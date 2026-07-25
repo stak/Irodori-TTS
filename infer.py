@@ -200,6 +200,17 @@ def main() -> None:
         help="Scale predicted duration when --seconds is omitted (>1 longer, <1 shorter).",
     )
     parser.add_argument(
+        "--duration-ignore-speaker",
+        action="store_true",
+        help=(
+            "Predict duration from the unconditional speaker token, ignoring the "
+            "Speaker Inversion embedding / reference audio. Timbre still uses the "
+            "speaker condition; only length prediction ignores it. Useful when a "
+            "per-character LoRA already encodes pacing and SI otherwise pulls "
+            "duration toward the mean."
+        ),
+    )
+    parser.add_argument(
         "--num-candidates",
         type=int,
         default=1,
@@ -430,6 +441,7 @@ def main() -> None:
             decode_mode=str(args.decode_mode),
             seconds=None if args.seconds is None else float(args.seconds),
             duration_scale=float(args.duration_scale),
+            duration_ignore_speaker=bool(args.duration_ignore_speaker),
             max_ref_seconds=float(args.max_ref_seconds)
             if args.max_ref_seconds is not None
             else None,
