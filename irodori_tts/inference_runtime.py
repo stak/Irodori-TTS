@@ -294,16 +294,22 @@ class SamplingRequest:
     # learned null/unconditional speaker token instead. Text-dependent length
     # variation is unaffected.
     #
-    # Rationale: a Speaker Inversion embedding is optimized only against the
-    # RF/DiT reconstruction loss (the duration branch is detached and the
-    # predictor is frozen during SI training), so it carries no length signal
-    # the predictor was trained to read and is out-of-distribution for it.
-    # Feeding it as the duration condition drags predicted length toward the
-    # population mean. With a per-character LoRA that fully retrains the
-    # duration predictor (modules_to_save) the null path already encodes that
-    # character's pacing, so ignoring the speaker here reproduces the natural
-    # LoRA-only duration while keeping SI for timbre. Has no effect when no
-    # speaker condition is supplied.
+    # Rationale: the duration predictor is conditioned on the speaker embedding
+    # (has_speaker gates the null token vs. speaker_state in _speaker_vec). When
+    # a per-character LoRA is baked speaker-unconditioned -- e.g. so a Speaker
+    # Inversion embedding or reference stays applicable afterward -- it fully
+    # retrains the duration predictor (modules_to_save) with has_speaker=False
+    # only, so the character's pacing lives entirely in the null/unconditional
+    # path and the speaker-conditioned duration path is never trained. Supplying
+    # any speaker condition at inference (an SI embedding OR reference audio)
+    # flips has_speaker=True and routes length through that untrained path,
+    # shifting predicted duration off the intended pacing. This is not specific
+    # to SI: reference audio shifts it too (empirically more). Setting this flag
+    # keeps duration on the null path while the speaker condition still drives
+    # timbre, reproducing the speaker-unconditioned pacing. Default False,
+    # because a duration predictor that *was* trained speaker-conditioned should
+    # let the speaker inform pacing. Has no effect when no speaker condition is
+    # supplied.
     duration_ignore_speaker: bool = False
     min_seconds: float = 0.5
     max_seconds: float = 30.0
