@@ -238,6 +238,7 @@ def _run_generation(
     seed_raw: str,
     seconds_raw: str,
     duration_scale: float,
+    duration_ignore_speaker: bool,
     t_schedule_mode: str,
     sway_coeff: float,
     cfg_guidance_mode: str,
@@ -336,6 +337,7 @@ def _run_generation(
             decode_mode="sequential",
             seconds=manual_seconds,
             duration_scale=float(duration_scale),
+            duration_ignore_speaker=bool(duration_ignore_speaker),
             max_ref_seconds=30.0,
             max_text_len=None,
             num_steps=int(num_steps),
@@ -503,6 +505,15 @@ def build_ui() -> gr.Blocks:
                     value=1.0,
                     step=0.01,
                 )
+                duration_ignore_speaker = gr.Checkbox(
+                    label="Duration: ignore speaker (SI)",
+                    value=False,
+                    info=(
+                        "Predict length from the unconditional speaker token. "
+                        "Timbre still uses SI/reference; only length ignores it. "
+                        "Restores natural LoRA-only pacing when SI flattens duration."
+                    ),
+                )
 
             with gr.Row():
                 t_schedule_mode = gr.Dropdown(
@@ -613,6 +624,7 @@ def build_ui() -> gr.Blocks:
                 seed_raw,
                 seconds_raw,
                 duration_scale,
+                duration_ignore_speaker,
                 t_schedule_mode,
                 sway_coeff,
                 cfg_guidance_mode,

@@ -289,6 +289,22 @@ class SamplingRequest:
     decode_mode: str = "sequential"
     seconds: float | None = None
     duration_scale: float = 1.0
+    # When True, the duration predictor ignores the speaker condition (Speaker
+    # Inversion embedding or reference audio) and predicts length from the
+    # learned null/unconditional speaker token instead. Text-dependent length
+    # variation is unaffected.
+    #
+    # Rationale: a Speaker Inversion embedding is optimized only against the
+    # RF/DiT reconstruction loss (the duration branch is detached and the
+    # predictor is frozen during SI training), so it carries no length signal
+    # the predictor was trained to read and is out-of-distribution for it.
+    # Feeding it as the duration condition drags predicted length toward the
+    # population mean. With a per-character LoRA that fully retrains the
+    # duration predictor (modules_to_save) the null path already encodes that
+    # character's pacing, so ignoring the speaker here reproduces the natural
+    # LoRA-only duration while keeping SI for timbre. Has no effect when no
+    # speaker condition is supplied.
+    duration_ignore_speaker: bool = False
     min_seconds: float = 0.5
     max_seconds: float = 30.0
     max_ref_seconds: float | None = 30.0
@@ -1516,7 +1532,14 @@ class InferenceRuntime:
                 has_speaker_duration = torch.zeros(
                     (num_candidates,), dtype=torch.bool, device=self.model_device
                 )
-                if speaker_mask_override is not None:
+                if req.duration_ignore_speaker:
+                    # Keep the all-False tensor so the duration predictor falls
+                    # back to its null/unconditional speaker token. The speaker
+                    # condition (SI embed / reference) still flows into the RF
+                    # sampler below for timbre; only length prediction ignores
+                    # it. See SamplingRequest.duration_ignore_speaker.
+                    _log("info: duration predictor ignoring speaker condition (unconditional length).")
+                elif speaker_mask_override is not None:
                     has_speaker_duration = speaker_mask_override.any(dim=1)
                 elif self.model_cfg.use_speaker_condition_resolved and ref_mask is not None:
                     has_speaker_duration = ref_mask.any(dim=1)
