@@ -14,6 +14,10 @@ GPU power management adds run-to-run variance (see
 
 All optimizations are inference-only. Training code paths are untouched.
 
+This document covers the speed work only. For the fork's other changes — extra
+scripts, the `duration_ignore_speaker` switch, runtime API additions — see
+[Fork Notes](fork.md).
+
 ## Performance Profile
 
 The optimizations whose outputs differ from upstream are grouped behind one
@@ -21,15 +25,28 @@ switch:
 
 | `IRODORI_PERF_PROFILE` | Meaning |
 |---|---|
-| `upstream` (default) | TF32, LoRA merge, CUDA graphs, fp16 decode and text bucketing are all **off**. Outputs are **bit-identical to unmodified upstream Irodori-TTS** (for `num_candidates > 1` the fork's per-candidate seed derivation applies regardless of profile; see the summary table). |
-| `recommended` | The fork's tuned set: all five on. This is the configuration every measurement in this document refers to. |
+| `upstream` (default) | TF32, LoRA merge, the sampler CUDA graphs, the duration-prediction CUDA graph, fp16 decode and text bucketing are all **off**. Outputs are **bit-identical to unmodified upstream Irodori-TTS** (for `num_candidates > 1` the fork's per-candidate seed derivation applies regardless of profile; see the summary table). |
+| `recommended` | The fork's tuned set: all six on. This is the configuration every measurement in this document refers to. |
+
+An unrecognized `IRODORI_PERF_PROFILE` value raises `ValueError` at startup
+rather than falling back to a default. The value is trimmed and lowercased, so
+`RECOMMENDED` works; an empty or whitespace-only value counts as unset.
 
 The individual variables (`IRODORI_DISABLE_*`, `IRODORI_TEXT_BUCKETS`)
 override the profile in both directions — e.g. `IRODORI_DISABLE_TF32=1`
 forces TF32 off under `recommended`, and `IRODORI_DISABLE_TF32=0` forces it
-on under `upstream`. Optimizations that are exact (bit-identical, first four
-rows below) are always on. `IRODORI_COMPILE` is a separate opt-in because it
-needs a Triton toolchain.
+on under `upstream`. Only the exact string `1` disables an optimization: any
+other non-empty value (`0`, `true`, `yes`, ...) **forces it on**, so
+`IRODORI_DISABLE_FP16_DECODE=true` *enables* fp16 decode. An empty value is
+treated as unset and defers to the profile.
+
+The four optimizations marked `always on` in the table below are exact
+(bit-identical) and unconditional. Being exact is not what makes an
+optimization unconditional, though: the two CUDA graph rows are also exact
+against eager execution, yet stay profile-gated because capture costs time
+and interacts with bucketing.
+
+`IRODORI_COMPILE` is a separate opt-in because it needs a Triton toolchain.
 
 ## Summary of Changes
 
@@ -47,10 +64,10 @@ needs a Triton toolchain.
 | Text-length bucketing (short texts padded to 64 instead of max_text_len) | all | ~41 dB SNR for short texts (inaudible, deterministic) | profile; `IRODORI_TEXT_BUCKETS` |
 | torch.compile-fused kernels replayed inside the CUDA step graphs (opt-in) | CUDA + Triton (Linux/WSL2) | different sampling trajectory (judge by ear); deterministic | `IRODORI_COMPILE=1` to enable |
 | Latent-length bucketing (graphs shared across lengths) | CUDA only | ~47 dB SNR when padding occurs (inaudible, deterministic) | `IRODORI_CUDA_GRAPH_BUCKET=1` disables padding |
-| LoRA hot-swap keeping cached graphs | CUDA only | tiny fp drift per swap | (checkbox; default off) |
+| LoRA hot-swap keeping cached graphs | CUDA only | tiny fp drift per swap | `SamplingRequest.lora_hot_swap` (`gradio_app.py` checkbox; default off) |
 | Per-candidate seeds for `num_candidates > 1` (candidate i draws from seed + i) | all | different multi-candidate outputs per seed vs upstream; single-candidate unchanged | always on (semantic API change, reported via `used_seeds`) |
-| Gradio: SilentCipher watermark toggle | - | none (watermark on by default) | - |
-| Gradio: offline-first HF checkpoint resolution | - | none | `IRODORI_OFFLINE_FIRST_CHECKPOINT=1` to enable |
+| `gradio_app.py`: SilentCipher watermark toggle (not in `gradio_app_voicedesign.py`) | - | none (watermark on by default) | - |
+| `gradio_app.py`: offline-first HF checkpoint resolution (not in `gradio_app_voicedesign.py`) | - | none | `IRODORI_OFFLINE_FIRST_CHECKPOINT=1` to enable |
 
 ## Prerequisites and Assumptions
 
@@ -79,17 +96,28 @@ kernels themselves (see [torch.compile](#torchcompile-linux--wsl2-opt-in)).
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `IRODORI_PERF_PROFILE` | `upstream` | `recommended` enables the five profile-gated optimizations below |
+| `IRODORI_PERF_PROFILE` | `upstream` | `recommended` enables the six profile-gated optimizations below. Trimmed and lowercased; an unrecognized value raises `ValueError` |
 | `IRODORI_DISABLE_TF32` | (profile) | `1` disables TF32 matmul, `0` forces it on |
 | `IRODORI_DISABLE_LORA_MERGE` | (profile) | `1` keeps LoRA adapters unmerged (upstream behavior), `0` forces merging |
 | `IRODORI_DISABLE_CUDA_GRAPH` | (profile) | `1` disables graph capture/replay entirely, `0` forces it on |
-| `IRODORI_DISABLE_DURATION_GRAPH` | (profile) | `1` keeps condition encoding + duration prediction eager (sampler graphs unaffected), `0` forces the graph on |
-| `IRODORI_DISABLE_FP16_DECODE` | (profile) | `1` keeps the codec decoder in fp32 (exact decode, ~2x slower), `0` forces fp16 decode |
+| `IRODORI_DISABLE_DURATION_GRAPH` | (profile) | `1` keeps condition encoding + duration prediction eager (sampler graphs unaffected). `0` re-enables it, but the duration graph additionally requires the sampler graphs, so `0` alone does nothing under `upstream` — see the note below |
+| `IRODORI_DISABLE_FP16_DECODE` | (profile) | `1` keeps the codec decoder in fp32 (exact decode, ~2x slower), `0` forces fp16 decode. No-op unless codec precision is `fp32` *and* the codec device is CUDA — with `--codec-precision bf16` the flag is silently ignored in both directions |
 | `IRODORI_TEXT_BUCKETS` | (profile: `64` / `0`) | Comma-separated text-length buckets (tokens); short texts are padded to the smallest fitting bucket instead of max_text_len. `0` disables (upstream padding); empty is treated as unset |
 | `IRODORI_COMPILE` | `0` | `1` runs the DiT through torch.compile and replays the fused kernels inside the CUDA step graphs. Requires a working Triton toolchain (Linux/WSL2 + C compiler); no effect on outputs' determinism, but the sampling trajectory changes |
 | `IRODORI_CUDA_GRAPH_BUCKET` | `16` | Latent-length bucket size in patched steps; `1` disables padding |
 | `IRODORI_CUDA_GRAPH_CACHE` | `64` | Max cached graph entries (per-entry VRAM is small; pool and condition buffers are shared) |
-| `IRODORI_OFFLINE_FIRST_CHECKPOINT` | `0` | `1` makes the Gradio app resolve HF checkpoints from the local cache first (skips the network round-trip, but does not pick up new uploads) |
+| `IRODORI_OFFLINE_FIRST_CHECKPOINT` | `0` | `1` makes `gradio_app.py` (not `gradio_app_voicedesign.py`) resolve HF checkpoints from the local cache first (skips the network round-trip, but does not pick up new uploads) |
+
+The two graph toggles are **ANDed**: the duration graph engages only when
+`IRODORI_DISABLE_CUDA_GRAPH` and `IRODORI_DISABLE_DURATION_GRAPH` are *both*
+enabled. So `IRODORI_DISABLE_CUDA_GRAPH=1` also kills the duration graph, and
+setting only `IRODORI_DISABLE_DURATION_GRAPH=0` under the default `upstream`
+profile has no effect — pair it with `IRODORI_DISABLE_CUDA_GRAPH=0` or use the
+`recommended` profile.
+
+The compiled-kernel and Triton on-disk caches are relocated to
+`${XDG_CACHE_HOME:-~/.cache}/irodori-tts/`; see
+[Fork Notes](fork.md#compile-and-triton-cache-location).
 
 The default (`upstream` profile with nothing else set) reproduces upstream
 outputs **bit-identically**; the remaining always-on optimizations are exact.
@@ -115,11 +143,14 @@ outputs **bit-identically**; the remaining always-on optimizations are exact.
   by a frame), so judge it by ear, not SNR. LoRA merge rounding also lands in
   bf16. Keep fp32 when exact fp32 fidelity or fp32-tagged reproducibility
   matters.
-- **Codec Precision should stay fp32**: with the default fp16 decode path the
-  decoder already runs at half precision speed (~10 ms) with ~60 dB SNR and
-  an fp32 encoder. Selecting bf16/fp16 codec precision is not faster and only
-  lowers quality (bf16 decode measured ~42 dB), and it additionally moves the
-  reference-audio *encoder* off fp32.
+- **Codec Precision should stay fp32**: under the `recommended` profile the
+  fp16 decode path already runs the decoder at half precision speed (~10 ms)
+  with ~60 dB SNR while keeping an fp32 encoder. `--codec-precision` accepts
+  only `fp32` and `bf16` (there is no `fp16` codec precision — fp16 exists only
+  as the internal decode-path conversion), and selecting `bf16` is not faster
+  while lowering quality (bf16 decode measured ~42 dB) and moving the
+  reference-audio *encoder* off fp32. Note that `bf16` also disables the fp16
+  decode path entirely, since that path requires an fp32 codec.
 
 ## torch.compile (Linux / WSL2, opt-in)
 
@@ -177,7 +208,11 @@ Practical consequences:
   (same `IRODORI_*` variables, `IRODORI_COMPILE=1`, every production
   `--num-candidates` value and every production `--lora-adapter`). This
   moves the cold-compile minutes to a chosen point in time; without it, each
-  uncached shape stalls its first real request.
+  uncached shape stalls its first real request. *Once* per machine is enough
+  only because this fork relocates the inductor cache out of `/tmp` so it
+  survives a reboot — see
+  [Fork Notes](fork.md#compile-and-triton-cache-location), which also covers
+  how to wipe the cache after a torch/driver upgrade.
 - **Per-process warmup cannot be cached away**: each process re-traces once
   per trace unit and per loaded adapter (~9-12 s each). For adapter
   rotation, request each adapter once right after startup (with hot-swap
@@ -208,9 +243,10 @@ Notes:
   replayed as one CUDA graph (~14 ms -> ~3-4 ms per request on the reference
   setup). It is captured lazily on the first eligible request (~0.1 s
   one-time) and validated bit-exact against eager at capture.
-  Only fixed-shape requests take this path: reference-audio and
-  speaker-embedding requests, and non-default `max_text_len`, run the
-  unchanged eager code. Unlike the sampler graphs, this graph is dropped on
+  Reference-audio and speaker-embedding requests are not eligible and run the
+  unchanged eager code. A non-default `max_text_len` does **not** fall back to
+  eager: it only yields a different shape signature, so it captures its own
+  graph entry. Unlike the sampler graphs, this graph is dropped on
   *every* LoRA switch — hot-swap explicitly permits
   `modules_to_save=duration_predictor`, which replaces module storage the
   duration graph captured — and recaptures on the next request.
@@ -267,8 +303,8 @@ above.)
   the TF32 matmul change above. cuDNN is forced to deterministic conv
   algorithms for reduced-precision decode calls (half-precision autoselect
   is otherwise nondeterministic run-to-run, and the deterministic algorithms
-  are not measurably slower here); this also makes explicitly selected
-  fp16/bf16 codec precision reproducible, which it previously was not.
+  are not measurably slower here); this also makes an explicitly selected
+  `bf16` codec precision reproducible, which it previously was not.
 
 ## Rejected decode optimizations (measured)
 
@@ -299,14 +335,19 @@ the DACVAE decoder is **GPU-compute-bound**, not launch-bound:
   proportionally fewer graphs. `IRODORI_TEXT_BUCKETS=0` roughly halves this.
   Upstream uses correspondingly less.
 - **Offline-first checkpoint resolution** (opt-in,
-  `IRODORI_OFFLINE_FIRST_CHECKPOINT=1`): the Gradio app then resolves HF-hub
+  `IRODORI_OFFLINE_FIRST_CHECKPOINT=1`): `gradio_app.py` then resolves HF-hub
   checkpoints from the local cache first, skipping a network round-trip per
   click. While a cached copy exists, a newer `model.safetensors` published
   upstream is **not** picked up automatically; clear the HF cache entry (or
   download manually) to update.
-- **Gradio API surface**: `_run_generation` takes additional inputs
-  (hot-swap flag, watermark flag), so `gradio_client` calls written against
-  upstream need their argument lists updated.
+- **Gradio API surface**: `_run_generation` takes additional inputs, and one of
+  them is inserted **mid-signature**, so `gradio_client` calls written against
+  upstream must have their argument lists rebuilt rather than extended:
+  - `gradio_app.py`: `duration_ignore_speaker` at position **15** (right after
+    `duration_scale`), then `lora_hot_swap` and `apply_watermark` appended at
+    the end (positions 32 and 33 of 33).
+  - `gradio_app_voicedesign.py`: `duration_ignore_speaker` at position **15**
+    only; it has no hot-swap or watermark input.
 - **Reference-audio requests and per-request `max_text_len` overrides**
   produce different conditioning shapes per request, so each new reference
   length captures its own graphs on first use. Speaker-embedding (SI) and
