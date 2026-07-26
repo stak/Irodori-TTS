@@ -214,6 +214,8 @@ def sample_euler_rf_cfg(
         torch.Tensor | None,
     ]
     | None = None,
+    init_latent: torch.Tensor | None = None,
+    init_strength: float | None = None,
 ) -> torch.Tensor:
     """
     Euler sampling over RF ODE with text/reference/caption conditioning CFG.
@@ -222,6 +224,15 @@ def sample_euler_rf_cfg(
       encoded_conditions: Optional precomputed output of model.encode_conditions with
         identical conditioning arguments; avoids re-encoding when the caller already
         encoded conditions (e.g. for duration prediction).
+      init_latent: Optional source latent (B or 1, sequence_length, patched_latent_dim)
+        in the generation target space, enabling SDEdit-style performance transfer
+        ("i2i"). When given together with init_strength=tau, sampling starts from
+        x_tau = (1-tau) * init_latent + tau * noise and integrates the RF ODE from
+        t=tau down to 0, so the source recording's timing/prosody is partially
+        preserved while conditioning (timbre) repaints it. Its length defines the
+        output length; the caller must bypass duration prediction accordingly.
+      init_strength: SDEdit noise strength tau in (0, 1]. tau -> 1 reproduces plain
+        text-to-speech (source ignored); smaller tau hews closer to init_latent.
 
     Returns:
       latent sequence in patched space, shape (B, sequence_length, patched_latent_dim)
@@ -232,7 +243,7 @@ def sample_euler_rf_cfg(
     latent_dim = model.cfg.patched_latent_dim
 
     rngs, rng_device = _make_rngs(seed=seed, batch_size=batch_size, device=device)
-    x_t = torch.cat(
+    noise = torch.cat(
         [
             torch.randn(
                 (1, sequence_length, latent_dim),
@@ -245,9 +256,37 @@ def sample_euler_rf_cfg(
         dim=0,
     )
     if rng_device != device:
-        x_t = x_t.to(device=device)
+        noise = noise.to(device=device)
     if truncation_factor is not None:
-        x_t = x_t * float(truncation_factor)
+        noise = noise * float(truncation_factor)
+
+    # SDEdit-style performance transfer: instead of starting from pure noise at
+    # t~1, start the RF ODE partway along the path from a source latent. tau is
+    # the "how much to respect the input" knob (small tau => follow the source
+    # recording's timing/prosody closely; tau=1 => plain TTS). The schedule top
+    # is capped at init_scale so t never hits exactly 1.
+    init_scale = 0.999
+    sdedit_active = init_latent is not None and init_strength is not None
+    if sdedit_active:
+        tau = float(init_strength)
+        if not (0.0 < tau <= 1.0):
+            raise ValueError(f"init_strength (tau) must be in (0, 1], got {init_strength!r}.")
+        t_top = min(tau, init_scale)
+        init = init_latent.to(device=device, dtype=dtype)
+        if init.dim() != 3:
+            raise ValueError(f"init_latent must be 3D (B, S, D), got shape {tuple(init.shape)}.")
+        if init.shape[0] == 1 and batch_size > 1:
+            init = init.expand(batch_size, -1, -1)
+        if init.shape[0] != batch_size or init.shape[1] != sequence_length or init.shape[2] != latent_dim:
+            raise ValueError(
+                "init_latent shape mismatch: expected "
+                f"({batch_size}, {sequence_length}, {latent_dim}), got {tuple(init.shape)}."
+            )
+        # x_tau = (1 - tau) * x0 + tau * noise  (RF convention: t=0 clean, t=1 noise).
+        x_t = (1.0 - t_top) * init + t_top * noise
+    else:
+        t_top = init_scale
+        x_t = noise
 
     if cfg_scale is not None:
         # Backward compatibility for old single-scale caller.
@@ -271,7 +310,6 @@ def sample_euler_rf_cfg(
             "Expected one of: independent, joint, alternating."
         )
 
-    init_scale = 0.999
     t_schedule_mode_norm = str(t_schedule_mode).strip().lower()
     sway_coeff_value = float(sway_coeff)
     if not math.isfinite(sway_coeff_value):
@@ -288,7 +326,7 @@ def sample_euler_rf_cfg(
         raise ValueError(
             f"Unsupported t_schedule_mode={t_schedule_mode!r}. Expected 'linear' or 'sway'."
         )
-    t_schedule = (1.0 - u) * init_scale
+    t_schedule = (1.0 - u) * t_top
     if not bool(torch.all(t_schedule[:-1] > t_schedule[1:]).item()):
         raise ValueError("t_schedule must be strictly decreasing; adjust num_steps or sway_coeff.")
     # Materialize schedule as Python floats once, so the sampling loop below does not
@@ -705,6 +743,7 @@ def sample_euler_rf_cfg(
     # bit-identical to eager execution, so output audio does not change.
     graph_supported = (
         cuda_graph_cache is not None
+        and not sdedit_active
         and device.type == "cuda"
         and cfg_guidance_mode == "independent"
         and rescale_k is None
