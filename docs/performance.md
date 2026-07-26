@@ -346,8 +346,9 @@ the DACVAE decoder is **GPU-compute-bound**, not launch-bound:
   - `gradio_app.py`: `duration_ignore_speaker` at position **15** (right after
     `duration_scale`), then `lora_hot_swap` and `apply_watermark` appended at
     the end (positions 32 and 33 of 33).
-  - `gradio_app_voicedesign.py`: `duration_ignore_speaker` at position **15**
-    only; it has no hot-swap or watermark input.
+  - `gradio_app_voicedesign.py`: `duration_ignore_speaker` at position **14**
+    (again right after `duration_scale`, which sits one slot earlier here) of
+    31; it has no hot-swap or watermark input.
 - **Reference-audio requests and per-request `max_text_len` overrides**
   produce different conditioning shapes per request, so each new reference
   length captures its own graphs on first use. Speaker-embedding (SI) and

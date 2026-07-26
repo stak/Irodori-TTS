@@ -252,7 +252,9 @@ fields beyond the upstream set:
 addition it shares with `gradio_app.py` is the *"Duration: ignore speaker (SI)"*
 checkbox.
 
-Both apps insert `duration_ignore_speaker` into `_run_generation` as the **15th**
-positional argument (right after `duration_scale`), so `gradio_client` scripts
-written against upstream argument lists must be updated rather than appended to.
+Both apps insert `duration_ignore_speaker` into `_run_generation` right after
+`duration_scale` — the **15th** positional argument in `gradio_app.py` (of 33)
+and the **14th** in `gradio_app_voicedesign.py` (of 31), since `duration_scale`
+sits one slot earlier there. `gradio_client` scripts written against upstream
+argument lists must therefore be rebuilt rather than appended to.
 See the *Gradio API surface* note in [docs/performance.md](performance.md).
