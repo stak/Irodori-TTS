@@ -33,6 +33,12 @@ VoiceDesign checkpoint.
 
 Use either `--checkpoint` or `--hf-checkpoint`, not both.
 
+### Output
+
+| Parameter | Default | Notes |
+|-----------|---------|-------|
+| `--output-wav` | `output.wav` | Destination WAV path. With `--num-candidates > 1` the candidates are written as `<stem>_001.wav`, `<stem>_002.wav`, ... next to this path instead of the path itself. |
+
 ### Text, Caption, and Reference Conditioning
 
 | Parameter | Default | Notes |
@@ -59,8 +65,18 @@ speaker reference is reused many times.
 
 | Parameter | Default | Notes |
 |-----------|---------|-------|
-| `--seconds` | `None` | Manual output duration. If set, it always overrides the default duration behavior. |
+| `--seconds` | `None` | Manual output duration. If set, it always overrides the default duration behavior. Hard-clamped to `[0.5, 30.0]` seconds (see the note below). |
 | `--duration-scale` | `1.0` | Multiplies the predicted duration when duration prediction is used. Values above `1.0` produce longer audio; values below `1.0` produce shorter audio. |
+| `--duration-ignore-speaker` | `False` | Predicts length from the unconditional speaker token, ignoring the Speaker Inversion embedding or reference audio. Timbre still uses the speaker condition; only length prediction ignores it. Fork-only; see [Fork Notes](fork.md#duration-prediction-without-the-speaker-condition) for when it is the right choice. |
+
+Both manual and predicted durations are clamped to the runtime's
+`min_seconds` / `max_seconds` bounds, which default to `0.5` and `30.0` and are
+`SamplingRequest` fields rather than CLI flags — there is no way to widen them
+from `infer.py`. A manual `--seconds` outside the range is clamped with a
+warning in the returned messages; a *predicted* duration outside the range is
+clamped silently (the info line reports the raw predicted frames and the final
+frame count, but does not say that a clamp occurred). Checkpoints without a
+duration predictor fall back to a fixed 30 seconds, which ignores both bounds.
 
 The recommended duration behavior depends on the checkpoint:
 
@@ -164,7 +180,9 @@ a reference waveform.
 | `--model-device` | auto | Device for the RF-DiT model, for example `cuda`, `mps`, or `cpu`. |
 | `--codec-device` | auto | Device for DACVAE encode/decode. It can differ from `--model-device`. |
 | `--model-precision` | `fp32` | Model compute precision: `fp32` or `bf16`. |
-| `--codec-precision` | `fp32` | Codec compute precision: `fp32` or `bf16`. |
+| `--codec-precision` | `fp32` | Codec compute precision: `fp32` or `bf16`. There is no `fp16` option. |
+| `--codec-deterministic-encode` / `--no-codec-deterministic-encode` | `True` | Uses the deterministic DACVAE encode path for reference audio. |
+| `--codec-deterministic-decode` / `--no-codec-deterministic-decode` | `True` | Uses the deterministic DACVAE decode path for generated latents. |
 | `--compile-model` | `False` | Enables `torch.compile` for core inference methods. First run is slower due to compilation. |
 | `--compile-dynamic` | `False` | Uses `dynamic=True` with `torch.compile`. |
 | `--context-kv-cache` | `True` | Precomputes text/speaker/caption K/V projections for faster sampling. |
@@ -172,6 +190,13 @@ a reference waveform.
 For CUDA inference, `bf16` can reduce memory use and improve speed on supported GPUs.
 For CPU or MPS, `fp32` is the safer default. `--compile-model` is most useful when
 running many requests with similar shapes.
+
+`--compile-model` compiles the core inference methods on its own. This fork adds a
+separate, more aggressive `IRODORI_COMPILE=1` path that compiles the DiT and replays
+the fused kernels inside CUDA graphs; the two are different mechanisms and
+`IRODORI_COMPILE` is the one the measurements in
+[Performance Notes](performance.md) refer to. `--codec-precision bf16` is
+specifically **not** recommended — see the same document.
 
 ### Tail Trimming and Timings
 
@@ -204,9 +229,22 @@ override YAML values when explicitly provided.
 | `--output-dir` | `outputs/irodori_tts` | Directory for checkpoints, trainer state, configs, and logs. |
 | `--init-checkpoint` | `None` | Initializes model weights from a `.pt` or `.safetensors` checkpoint, then starts optimizer/scheduler state from scratch. |
 | `--resume` | `None` | Restores full training state from a training checkpoint. Use `.pt` for full-model runs and checkpoint directories for LoRA runs. |
+| `--device` | `cuda` when available, else `cpu` | Training device. Under `torchrun` (`WORLD_SIZE > 1`) it must start with `cuda` or startup raises, and each rank binds to `cuda:$LOCAL_RANK` regardless of any index given here. |
 
 Use `--init-checkpoint` for fine-tuning from released inference weights. Use `--resume`
 only to continue an interrupted training run.
+
+### Data Loading
+
+| Parameter / Field | Default in dataclass | Notes |
+|-------------------|----------------------|-------|
+| `num_workers` / `--num-workers` | `2` | PyTorch `DataLoader` worker processes per rank. All shipped configs raise this: `16` for the RF/duration/LoRA configs, `8` for the Speaker Inversion config. Latents are read from disk per sample, so the dataclass default is usually too low. |
+| `dataloader_persistent_workers` | `False` | Keeps worker processes alive between epochs. All shipped configs set `true`. |
+| `dataloader_prefetch_factor` | `2` | Batches prefetched per worker. All shipped configs set `4`. |
+
+These three are YAML-only except for `--num-workers`. Because every shipped config
+overrides all of them, the dataclass defaults are effectively only seen by runs that
+pass no config file.
 
 ### Model Config
 
@@ -252,6 +290,7 @@ their natural lengths.
 
 | Parameter / Field | Default in dataclass | Notes |
 |-------------------|----------------------|-------|
+| `max_steps` / `--max-steps` | `200000` | Total optimizer steps before training stops. All shipped configs set it far lower: `50000` for the v1/v2 configs, `30000` for the v3 configs, `3000` for Speaker Inversion. |
 | `precision` / `--precision` | `bf16` | Forward-pass compute precision. Weights and optimizer states remain FP32. |
 | `allow_tf32` / `--tf32` | `False` | Enables TF32 CUDA kernels for speed. |
 | `compile_model` / `--compile-model` | `False` | Enables `torch.compile` during training. |
@@ -347,15 +386,39 @@ mask, and returns `log1p(total_frames)`.
 | `lora_modules_to_save` / `--lora-modules-to-save` | `auto` | Extra modules saved with the adapter. `auto` saves `duration_predictor` for v3 duration-enabled models. Use `none` to disable. |
 
 For inference, pass the saved adapter directory to `infer.py --lora-adapter`.
-Dynamic LoRA loading requires `--compile-model` to remain disabled.
+Dynamic LoRA loading works with `--compile-model` and with this fork's
+`IRODORI_COMPILE=1` path; loading an adapter changes the module structure, so the
+first request after a load pays a one-time recompile (see
+[Performance Notes](performance.md) for the measured cost and how `precompile.py`
+absorbs it).
 
-Common presets:
+All presets in `LORA_TARGET_PRESETS` (`irodori_tts/lora.py`), smallest to largest
+coverage:
 
-- `diffusion_attn`: small, focused adaptation of diffusion attention.
-- `diffusion_attn_mlp`: broader diffusion adaptation.
-- `conditioning`: adapts conditioning projections.
-- `all_attn_mlp`: broad adaptation across encoders and diffusion blocks.
-- `all_linear`: largest preset; useful only when you intentionally want broad coverage.
+| Preset | Targets |
+|--------|---------|
+| `adaln` | Only the diffusion blocks' AdaLN modulation projections (`attention_adaln`, `mlp_adaln`). |
+| `diffusion_attn` | Diffusion block attention, including the cross-attention K/V projections for text/speaker/caption. The dataclass default. |
+| `diffusion_attn_mlp` | `diffusion_attn` plus the diffusion block MLPs. |
+| `conditioning` | Conditioning projections only: `cond_module`, the speaker encoder input projection, and the diffusion cross-attention K/V projections. |
+| `text_attn_mlp` | Text encoder attention + MLP. |
+| `caption_attn_mlp` | Caption encoder attention + MLP. |
+| `speaker_attn_mlp` | Speaker encoder input projection, attention + MLP. |
+| `diffusion_full` | `cond_module`, latent in/out projections, diffusion attention + MLP + both AdaLN blocks. |
+| `all_attn` | Attention only, across the text/caption/speaker encoders and the diffusion blocks (no MLPs). |
+| `all_attn_mlp` | Attention + MLP across all three encoders and the diffusion blocks (no AdaLN, no in/out projections). |
+| `all_linear` | Everything the presets cover: all three encoders, `cond_module`, in/out projections, diffusion attention + MLP + AdaLN. Largest preset; useful only when you intentionally want broad coverage. |
+
+`lora_target_modules` also accepts a regex or a comma-separated list of module
+suffixes instead of a preset name.
+
+The shipped configs do **not** agree on a preset:
+`configs/train_500m_v3_lora.yaml` and `configs/train_500m_v2_lora.yaml` use
+`diffusion_attn`, while `configs/train_500m_v3_voice_design_lora.yaml` and
+`configs/train_500m_v2_voice_design_lora.yaml` use `all_linear`. This matters if
+you intend to merge adapters later, because merging prefers a matching preset
+across sources (a mismatch merges over the union of targets, with a warning). Pick
+one preset up front for any set of adapters you plan to blend.
 
 LoRA checkpoints are saved as adapter directories. During conversion, adapter weights are
 merged into the base model so the exported `.safetensors` can be used directly for
@@ -418,15 +481,32 @@ manifest consumed by `train.py`.
 | `--speaker-id-prefix` | dataset name | Namespace prefix for generated `speaker_id` values. |
 | `--output-manifest` | required | Output JSONL path. |
 | `--latent-dir` | required | Directory where `.pt` latent files are written. |
+| `--codec-repo` | `Aratako/Semantic-DACVAE-Japanese-32dim` | DACVAE codec used to encode audio. It must match the codec the training checkpoint expects. |
+| `--codec-deterministic-encode` / `--no-...` | `True` | Uses the deterministic DACVAE encode path. |
+| `--codec-deterministic-decode` / `--no-...` | `True` | Uses the deterministic DACVAE decode path. |
+| `--device` | `cuda` when available, else `cpu` | Device used for codec encoding. Used in every example in the README. |
 | `--normalize-db` | `-16.0` | Loudness normalization before codec encode. Use `none` to disable. |
 | `--target-sample-rate` | `None` | Optional decode sample rate. |
 | `--min-sample-rate` | `0` | Skips decoded samples below this sample rate. |
 | `--max-seconds` | `None` | Trims source audio before encode. |
 | `--max-samples` | `None` | Maximum number of accepted samples to write per rank. |
+| `--skip-samples` | `0` | Skips this many samples from the start of the split before processing. |
 | `--num-gpus` | `None` | Spawns local multiprocessing with one process per GPU. |
-| `--shard-strategy` | `auto` | Sample sharding strategy for multiprocessing. |
+| `--shard-strategy` | `auto` | Sample sharding strategy for multiprocessing: `auto`, `stride`, `contiguous`, or `dataset`. |
 | `--merge-output` | `False` | Merges per-rank manifest shards after multi-GPU preprocessing. |
+| `--keep-shards` | `False` | Keeps the per-rank shard files after a merge. |
 | `--streaming` | `False` | Loads the dataset in streaming mode. |
+| `--prefetch` | `0` | Prefetch queue size for CPU-side sample preparation. `0` disables prefetching. |
+| `--prefetch-workers` | `1` | CPU worker threads feeding the prefetch queue. |
+| `--flush-every` | `0` | Flushes the manifest to disk every N accepted samples. `0` flushes only at the end. |
+| `--progress` / `--no-progress` | `True` | Enables the tqdm progress bar. |
+| `--progress-all` | `False` | Shows progress bars for all ranks in multi-GPU mode instead of rank 0 only. |
+| `--log-every` | `200` | Console log interval in processed samples. |
+| `--seed` | `0` | Seed for sample-order and preparation randomness. |
+| `--cache-dir` | `None` | Hugging Face `datasets` cache directory. |
+| `--trust-remote-code` / `--no-...` | `False` | Passed through to `datasets.load_dataset` for datasets with loading scripts. |
+
+Run `uv run --no-sync python prepare_manifest.py --help` for the authoritative list.
 
 For speaker-conditioned training, include a stable `speaker_id`. For v2 VoiceDesign training,
 include `caption`; `speaker_id` is optional. For v3 VoiceDesign training, include both
@@ -448,10 +528,23 @@ Use clean reference audio and keep `--ref-normalize-db` enabled. Then try increa
 
 ### Faster Inference
 
-Reduce `--num-steps`, keep `--context-kv-cache` enabled, and use `--decode-mode batch`
-when VRAM allows. On supported CUDA GPUs, try `--model-precision bf16` and
-`--codec-precision bf16`. Use `--compile-model` when serving many requests with similar
-lengths.
+On this fork, start with `IRODORI_PERF_PROFILE=recommended`, which is the single
+largest win by a wide margin (measured ~4x on the reference setup) and needs no CLI
+changes. See [Performance Notes](performance.md) for what it enables, and note that
+the default `upstream` profile leaves all of it off.
+
+Then: reduce `--num-steps`, keep `--context-kv-cache` enabled, and use
+`--decode-mode batch` when VRAM allows. On supported CUDA GPUs, try
+`--model-precision bf16` (it changes the sampling trajectory, so judge it by ear).
+
+Keep `--codec-precision fp32`. `bf16` codec precision was measured to be **no
+faster** while lowering decode quality to ~42 dB SNR, and it disables the fp16
+decode path that the recommended profile uses instead.
+
+`--compile-model` helps when serving many requests with similar lengths. On
+Linux/WSL2 the fork's `IRODORI_COMPILE=1` path goes further by replaying compiled
+kernels inside CUDA graphs; run `precompile.py` once first so no request pays a
+cold compile.
 
 ### Lower VRAM Inference
 
