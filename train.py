@@ -8,6 +8,7 @@ import random
 import re
 import shutil
 import sys
+import time
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -37,6 +38,12 @@ from irodori_tts.lora import (
     is_lora_adapter_dir,
     load_lora_adapter,
     train_config_uses_lora,
+)
+from irodori_tts.latent_stats import (
+    LATENT_STATS_NAME,
+    compute_latent_stats,
+    iter_dataset_latents,
+    save_latent_stats,
 )
 from irodori_tts.model import (
     DURATION_ARCHITECTURES,
@@ -158,6 +165,7 @@ def save_checkpoint(
     train_cfg: TrainConfig,
     *,
     base_init: dict | None = None,
+    latent_stats: dict | None = None,
 ) -> None:
     path = Path(path)
     if train_cfg.speaker_inversion_enabled:
@@ -174,6 +182,13 @@ def save_checkpoint(
             )
         model.save_pretrained(path)
         dump_configs(path / "config.json", model_cfg, train_cfg)
+        # Ship the character's per-channel latent statistics with every
+        # checkpoint, so performance transfer can normalize toward this
+        # character from the adapter directory alone. They depend only on the
+        # dataset, not on training progress, so periodic and best-val
+        # checkpoints carry the same file.
+        if latent_stats is not None:
+            save_latent_stats(path / LATENT_STATS_NAME, **latent_stats)
         (path / LORA_METADATA_NAME).write_text(
             json.dumps({"base_init": base_init}, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -273,6 +288,7 @@ def maybe_save_best_val_loss_checkpoint(
     model_cfg: ModelConfig,
     train_cfg: TrainConfig,
     base_init: dict | None,
+    latent_stats: dict | None = None,
 ) -> tuple[list[tuple[float, int, Path]], Path | None]:
     if keep_best_n <= 0:
         return checkpoints, None
@@ -301,6 +317,7 @@ def maybe_save_best_val_loss_checkpoint(
         model_cfg=model_cfg,
         train_cfg=train_cfg,
         base_init=base_init,
+        latent_stats=latent_stats,
     )
     checkpoints.append((float(val_loss), int(step), path))
     checkpoints = prune_best_val_loss_checkpoints(checkpoints, keep_best_n)
@@ -2360,6 +2377,36 @@ def main() -> None:
             print(
                 f"Validation split enabled: train={len(train_dataset)} valid={len(valid_dataset)} (ratio={train_cfg.valid_ratio:.4f}, valid_every={train_cfg.valid_every} steps)."
             )
+    # Per-channel latent statistics of this character, measured once from the
+    # whole training split and written into every LoRA checkpoint below.
+    # Performance transfer normalizes a performance source toward these, so
+    # shipping them with the adapter means inference needs the adapter directory
+    # alone rather than the dataset. Measured on the training split only, so a
+    # validation split stays unseen. Skipped for Speaker Inversion runs, whose
+    # checkpoint is a single file rather than a directory.
+    latent_stats_payload: dict | None = None
+    if train_config_uses_lora(train_cfg) and is_main_process:
+        stats_started = time.time()
+        try:
+            stats_mean, stats_std, stats_frames = compute_latent_stats(
+                iter_dataset_latents(train_dataset)
+            )
+        except Exception as exc:
+            print(f"warning: could not measure latent statistics ({exc!r}); skipping.")
+        else:
+            latent_stats_payload = {
+                "mean": stats_mean,
+                "std": stats_std,
+                "frames": int(stats_frames),
+                "utterances": int(len(train_dataset)),
+                "source": Path(train_cfg.manifest_path).name,
+            }
+            print(
+                f"Latent statistics measured: {len(train_dataset)} utterances, "
+                f"{stats_frames} frames, {stats_mean.numel()} channels "
+                f"({time.time() - stats_started:.1f}s)."
+            )
+
     drop_last = len(train_dataset) >= train_cfg.batch_size
     if not drop_last and is_main_process:
         print(
@@ -3077,6 +3124,7 @@ def main() -> None:
                         model_cfg,
                         train_cfg,
                         base_init=base_init,
+                        latent_stats=latent_stats_payload,
                     )
                     enforce_periodic_checkpoint_limit(
                         output_dir=output_dir,
@@ -3156,6 +3204,7 @@ def main() -> None:
                             model_cfg=model_cfg,
                             train_cfg=train_cfg,
                             base_init=base_init,
+                            latent_stats=latent_stats_payload,
                         )
                         if best_path is not None:
                             progress.write(
@@ -3239,6 +3288,7 @@ def main() -> None:
                     model_cfg=model_cfg,
                     train_cfg=train_cfg,
                     base_init=base_init,
+                    latent_stats=latent_stats_payload,
                 )
                 if best_path is not None:
                     progress.write(
@@ -3258,6 +3308,7 @@ def main() -> None:
                 model_cfg,
                 train_cfg,
                 base_init=base_init,
+                latent_stats=latent_stats_payload,
             )
             if wandb_run is not None:
                 wandb_run.summary["train/final_step"] = step

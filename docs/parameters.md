@@ -55,6 +55,33 @@ multiple speakers.
 For speaker-conditioned checkpoints, `--ref-latent` is the fastest path when the same
 speaker reference is reused many times.
 
+### Performance Transfer
+
+A fork addition: lets a recording direct the *acting* of a generation — its length, pausing,
+and rhythm, and to a degree its intonation — while the speaker channel above still decides
+whose voice comes out. The recording must say the same line as `--text`, or its content fights
+the text condition and the output garbles.
+
+| Parameter | Default | Notes |
+|-----------|---------|-------|
+| `--perf-wav` | `None` | Performance source waveform. Requires `--perf-strength`. Output length is taken from this recording and the duration predictor is bypassed. |
+| `--perf-latent` | `None` | Precomputed performance latent (`.pt`) in generation space, instead of encoding `--perf-wav`. |
+| `--perf-strength` | `None` | SDEdit noise strength `tau` in `(0, 1]`: how much to respect the recording. `1.0` ignores it (plain TTS); smaller values follow it more closely. Usable range is roughly `0.75`–`0.90`, and the best value depends on how far apart the two voices are, so it needs a short sweep per pair. |
+| `--perf-normalize` | `none` | Rewrites the source's per-channel latent statistics to the target character's, so its timbre pulls the output less. `center` replaces the temporal mean; `adain` also replaces the standard deviation. Barely matters with a character LoRA, which anchors timbre on its own; a Speaker-Inversion-only setup depends on it. |
+| `--perf-norm-wav` | `None` | Waveform of **the target character** whose statistics to normalize toward — not the performance source. One utterance is enough. |
+| `--perf-norm-latent` | `None` | Latent (`.pt`) of the target character, instead of encoding `--perf-norm-wav`. |
+| `--perf-norm-stats` | `None` | Precomputed statistics file for the target character, as training writes into each LoRA checkpoint. Skips encoding a waveform per request. |
+
+The target statistics are resolved from an explicit `--perf-norm-*` input, else the LoRA
+adapter, else `--ref-wav` / `--ref-latent`. LoRA training writes them into every checkpoint as
+`latent_stats.safetensors`, so with an adapter `--perf-normalize` needs no further arguments;
+with only `--ref-embed`, one of the `--perf-norm-*` inputs is required.
+
+Below its usable range `tau` stops degrading gracefully and the output's timbre flips onto the
+performance speaker. Judging this feature by speaker similarity alone is misleading — see the
+performance-transfer report in the workspace `docs/` for the measurements behind the ranges
+above, the failure modes, and why `--speaker-kv-scale` must not be used to fight timbre leakage.
+
 ### Duration Control
 
 | Parameter | Default | Notes |
