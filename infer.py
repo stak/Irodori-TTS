@@ -380,7 +380,87 @@ def main() -> None:
             "text+caption-only inference even when the checkpoint supports speaker conditioning."
         ),
     )
+    perf_group = parser.add_mutually_exclusive_group(required=False)
+    perf_group.add_argument(
+        "--perf-wav",
+        default=None,
+        help=(
+            "Performance-transfer source waveform (SDEdit-style 'i2i'): carries the "
+            "recording's timing and prosody into the output while the speaker channel "
+            "(--ref-wav/--ref-latent/--ref-embed) supplies timbre. Requires --perf-strength. "
+            "Output length is taken from this recording (duration predictor bypassed)."
+        ),
+    )
+    perf_group.add_argument(
+        "--perf-latent",
+        default=None,
+        help="Performance-transfer source latent (.pt) in generation space. Requires --perf-strength.",
+    )
+    parser.add_argument(
+        "--perf-strength",
+        type=float,
+        default=None,
+        help=(
+            "SDEdit noise strength tau in (0, 1] for performance transfer. Smaller = follow the "
+            "performance recording more closely; 1.0 = ignore it (plain TTS). Try 0.80-0.85."
+        ),
+    )
+    parser.add_argument(
+        "--perf-normalize",
+        choices=["none", "center", "adain"],
+        default="none",
+        help=(
+            "Strip the performance source's own timbre by rewriting its per-channel latent "
+            "statistics to the target character's: 'center' replaces the temporal mean, 'adain' "
+            "also replaces the standard deviation. Lets tau go lower before the output's voice "
+            "flips onto the performance speaker; matters most without a LoRA, which anchors "
+            "timbre well enough on its own (default: none)."
+        ),
+    )
+    perf_norm_group = parser.add_mutually_exclusive_group(required=False)
+    perf_norm_group.add_argument(
+        "--perf-norm-wav",
+        default=None,
+        help=(
+            "Waveform of the TARGET CHARACTER, whose statistics --perf-normalize normalizes "
+            "toward. Not the performance source: that one's statistics come from the recording "
+            "itself, so passing it here would normalize nothing. One utterance is enough. "
+            "Optional when --lora-adapter ships statistics or --ref-wav/--ref-latent is given; "
+            "required with only --ref-embed."
+        ),
+    )
+    perf_norm_group.add_argument(
+        "--perf-norm-latent",
+        default=None,
+        help="Latent (.pt) of the target character, instead of encoding --perf-norm-wav.",
+    )
+    perf_norm_group.add_argument(
+        "--perf-norm-stats",
+        default=None,
+        help=(
+            "Precomputed statistics file for the target character, as training writes into each "
+            "LoRA checkpoint. Skips encoding a waveform on every request."
+        ),
+    )
     args = parser.parse_args()
+
+    if (args.perf_wav is not None or args.perf_latent is not None) and args.perf_strength is None:
+        parser.error("--perf-wav/--perf-latent require --perf-strength (tau in (0, 1]).")
+    if args.perf_strength is not None and not (0.0 < float(args.perf_strength) <= 1.0):
+        parser.error("--perf-strength must be in (0, 1].")
+    if args.perf_normalize != "none" and not (
+        args.perf_norm_wav
+        or args.perf_norm_latent
+        or args.perf_norm_stats
+        or args.lora_adapter
+        or args.ref_wav
+        or args.ref_latent
+    ):
+        parser.error(
+            "--perf-normalize needs the target character's own statistics: pass "
+            "--perf-norm-wav (or --perf-norm-latent/--perf-norm-stats) for the character, use "
+            "--lora-adapter, or supply --ref-wav/--ref-latent."
+        )
 
     checkpoint_path = _resolve_checkpoint_path(args)
 
@@ -437,6 +517,13 @@ def main() -> None:
             no_ref=bool(args.no_ref),
             ref_normalize_db=args.ref_normalize_db,
             ref_ensure_max=bool(args.ref_ensure_max),
+            perf_wav=args.perf_wav,
+            perf_latent=args.perf_latent,
+            perf_strength=None if args.perf_strength is None else float(args.perf_strength),
+            perf_normalize=str(args.perf_normalize),
+            perf_norm_wav=args.perf_norm_wav,
+            perf_norm_latent=args.perf_norm_latent,
+            perf_norm_stats=args.perf_norm_stats,
             num_candidates=int(args.num_candidates),
             decode_mode=str(args.decode_mode),
             seconds=None if args.seconds is None else float(args.seconds),
