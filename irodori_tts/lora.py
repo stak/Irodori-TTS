@@ -42,17 +42,15 @@ LORA_TARGET_PRESETS: dict[str, str] = {
         r"^blocks\.\d+\.attention\."
         r"(wq|wk|wv|wo|wk_text|wv_text|wk_speaker|wv_speaker|wk_caption|wv_caption|gate)$"
     ),
-    # Like diffusion_attn but leaves the DiT's text/caption cross-attention
-    # projections -- and the attention output gate -- at their pretrained values,
-    # so only self-attention and the speaker condition adapt. Use this when the
-    # base model's response to the text itself must survive fine-tuning: a
+    # diffusion_attn minus the text and caption cross-attention projections, so
+    # self-attention, the speaker condition and the output gate adapt but the
+    # DiT keeps reading the text exactly as the base model does. Use this when
+    # the base model's response to the text itself must survive fine-tuning: a
     # single-speaker dataset that lacks the base model's annotation vocabulary
     # (e.g. the acting-direction emojis) otherwise re-tunes how text is read and
-    # weakens that response. Excluding `gate` measurably helps preserve it too,
-    # at the cost of some fit, which is why it is left out despite carrying no
-    # text conditioning itself.
-    "diffusion_self_speaker_attn": (
-        r"^blocks\.\d+\.attention\.(wq|wk|wv|wo|wk_speaker|wv_speaker)$"
+    # weakens that response.
+    "diffusion_attn_no_text": (
+        r"^blocks\.\d+\.attention\.(wq|wk|wv|wo|wk_speaker|wv_speaker|gate)$"
     ),
     "diffusion_attn_mlp": (
         r"^blocks\.\d+\."
