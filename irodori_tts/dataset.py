@@ -94,6 +94,7 @@ class LatentTextDataset(Dataset):
         self.enable_speaker_condition = bool(enable_speaker_condition)
         self.caption_key = str(caption_key)
         self._manifest_fp = None
+        self._manifest_fp_pid: int | None = None
         subset_index_set: set[int] | None = None
         if subset_indices is not None:
             subset_index_set = {int(x) for x in subset_indices}
@@ -155,8 +156,18 @@ class LatentTextDataset(Dataset):
         return latent
 
     def _manifest_file(self):
-        if self._manifest_fp is None or self._manifest_fp.closed:
+        # Reopen per process. DataLoader workers are forked, so a handle opened in
+        # the parent (the latent-statistics pass reads items before the loader
+        # starts) is shared by every worker: they seek on one file description and
+        # read each other's torn lines. Keying on the pid gives each worker its own.
+        pid = os.getpid()
+        if (
+            self._manifest_fp is None
+            or self._manifest_fp.closed
+            or self._manifest_fp_pid != pid
+        ):
             self._manifest_fp = self.manifest_path.open("r", encoding="utf-8")
+            self._manifest_fp_pid = pid
         return self._manifest_fp
 
     def _read_item(self, index: int) -> dict[str, Any]:
