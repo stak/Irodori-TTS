@@ -16,9 +16,11 @@ easy to merge. Everything this fork adds or changes is documented here or in
 | Inference speed optimizations, `IRODORI_PERF_PROFILE`, `IRODORI_*` env vars, CUDA graphs, `torch.compile` | [docs/performance.md](performance.md) |
 | `precompile.py` (pre-populate the `torch.compile` cache) | [precompile.py](#precompilepy) below |
 | Compile / Triton on-disk cache location | [Compile and Triton cache](#compile-and-triton-cache-location) below |
+| `diffusion_attn_no_text` LoRA target preset | [The `diffusion_attn_no_text` LoRA preset](#the-diffusion_attn_no_text-lora-preset) below |
 | `merge_lora_adapters.py` (blend LoRA adapters) | [Merging LoRA adapters](#merging-lora-adapters-voice-blending) below |
 | `blend_speaker_embeddings.py` (blend Speaker Inversion embeddings) | [Blending Speaker Inversion embeddings](#blending-speaker-inversion-embeddings) below |
 | `--duration-ignore-speaker` / `duration_ignore_speaker` | [Duration prediction without the speaker condition](#duration-prediction-without-the-speaker-condition) below |
+| Performance transfer (`--perf-wav` / `--perf-strength` / `--perf-normalize`), the SDEdit sampler start, and the `latent_stats.safetensors` that LoRA training now writes into each checkpoint | [Parameter Guide](parameters.md#performance-transfer) — the flags live with the rest of the CLI reference |
 | Gradio additions (watermark toggle, LoRA hot-swap, profile header, offline-first checkpoints) | [Gradio additions](#gradio-additions) below |
 | Runtime API additions (in-memory reference audio / speaker embedding) | [Runtime API additions](#runtime-api-additions) below |
 | Per-candidate seeds for `--num-candidates > 1` | [Parameter Guide](parameters.md) (`--seed`) and [docs/performance.md](performance.md) |
@@ -136,6 +138,33 @@ See `uv run --no-sync python precompile.py --help` for the remaining options
 (`--max-seconds`, model/codec device and precision, and the `--cfg-scale-text` /
 `--cfg-scale-speaker` scales, where only zero vs. non-zero changes the shape
 grid).
+
+## The `diffusion_attn_no_text` LoRA preset
+
+Upstream ships 11 `LORA_TARGET_PRESETS` (all of them tabulated in the
+[Parameter Guide](parameters.md)). This fork adds a 12th:
+
+```
+diffusion_attn          ^blocks\.\d+\.attention\.(wq|wk|wv|wo|wk_text|wv_text|wk_speaker|wv_speaker|wk_caption|wv_caption|gate)$
+diffusion_attn_no_text  ^blocks\.\d+\.attention\.(wq|wk|wv|wo|wk_speaker|wv_speaker|gate)$
+```
+
+`diffusion_attn_no_text` is `diffusion_attn` minus the **text and caption
+cross-attention K/V projections**, so the DiT keeps reading text exactly as the
+base model does. The output `gate` is deliberately kept: excluding it as well
+was tried and reverted, because it costs adaptation capacity without protecting
+the text path.
+
+Pick it when fine-tuning on data that lacks the base model's annotation
+vocabulary — for example the acting-direction emojis, which a default-preset
+LoRA re-tunes away. **The effect is modest**: measured on a single-speaker set,
+it recovers roughly 10–20% of the response the default preset loses, so treat it
+as one lever among several rather than a fix.
+
+No shipped config uses it; set `lora_target_modules: diffusion_attn_no_text`
+explicitly. Note that adapters trained with it should only be merged with other
+adapters using the same preset — see the mismatch warning under
+[Merging LoRA adapters](#merging-lora-adapters-voice-blending).
 
 ## Merging LoRA adapters (voice blending)
 

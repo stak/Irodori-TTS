@@ -21,6 +21,12 @@ from safetensors.torch import load_file as load_safetensors_file
 
 from . import perf_profile
 from .codec import DACVAECodec, patchify_latent, unpatchify_latent
+from .latent_stats import (
+    LATENT_STATS_NAME,
+    compute_latent_stats,
+    find_latent_stats,
+    load_latent_stats,
+)
 from .config import ModelConfig
 from .duration import build_duration_features
 from .lora import (
@@ -285,6 +291,61 @@ class SamplingRequest:
     ref_speaker_embedding: torch.Tensor | None = None
     ref_normalize_db: float | None = -16.0
     ref_ensure_max: bool = True
+    # Performance transfer (SDEdit-style "i2i"): a source recording whose timing
+    # and prosody are partially carried into the output. Independent of the
+    # speaker (ref_*) channel: perf_* sets the RF sampler's starting latent while
+    # ref_* / no_ref still supplies timbre. perf_wav is a waveform path; perf_latent
+    # a precomputed generation-space latent (.pt); perf_audio an in-memory waveform
+    # (requires perf_audio_sample_rate). perf_strength is the tau knob in (0, 1]:
+    # smaller = follow the recording more closely, 1.0 = plain TTS (source ignored).
+    # When any perf source is set together with perf_strength, the output length is
+    # taken from the performance source and duration prediction is bypassed.
+    perf_wav: str | None = None
+    perf_latent: str | None = None
+    perf_audio: torch.Tensor | None = None
+    perf_audio_sample_rate: int | None = None
+    perf_strength: float | None = None
+    # Latent instance normalization, which strips the performance source's own
+    # timbre so it pulls the sampler's trajectory less strongly toward that
+    # speaker. The per-channel statistics of a DACVAE latent taken over time
+    # carry much of the static speaker identity, while the normalized temporal
+    # pattern carries the acting; rewriting those statistics to the target
+    # character's therefore keeps the performance and drops the voice. (Same
+    # insight as instance normalization in AdaIN-VC.) Modes:
+    #   "none"   - use the source latent as-is
+    #   "center" - replace each channel's temporal mean with the target's
+    #   "adain"  - replace each channel's temporal mean AND standard deviation
+    # Non-"none" modes need the statistics of THE CHARACTER BEING GENERATED, not
+    # of the performance source: the source's own statistics are measured from
+    # the latent being normalized, so passing the performance source as the
+    # target would be an exact identity and normalize nothing.
+    #
+    # They must also be that character's own statistics rather than a generic
+    # neutral target. Measured without a LoRA at perf_strength=0.70, normalizing
+    # toward statistics pooled across five characters still let the voice flip
+    # onto the performance speaker (margin -0.18) where the target character's
+    # own statistics held it (+0.12), and normalizing to plain zero mean / unit
+    # variance was no better than not normalizing at all.
+    #
+    # Resolved in order: an explicit perf_norm_* input, then the LoRA adapter
+    # (training writes the statistics into every checkpoint), then
+    # ref_wav/ref_latent, which already describe the target speaker.
+    #
+    # Matters most at perf_strength <= 0.80, where an un-normalized source can
+    # flip the output's timbre onto the performance speaker; above ~0.90 the
+    # starting latent's weight (1 - tau) is too small for the mode to matter.
+    # It also matters far more without a LoRA: a character LoRA anchors timbre
+    # well enough on its own that the mode barely changes the outcome, while a
+    # Speaker-Inversion-only setup depends on it.
+    perf_normalize: str = "none"
+    # Where the target statistics come from when perf_normalize is set: one kind
+    # per field, mirroring the ref_* inputs. Optional -- see the resolution order
+    # above. A single utterance suffices, since these are only 2 scalars per
+    # latent channel; perf_norm_stats is a cached measurement (what training
+    # writes into a LoRA checkpoint) and avoids re-encoding a waveform per request.
+    perf_norm_wav: str | None = None
+    perf_norm_latent: str | None = None
+    perf_norm_stats: str | None = None
     num_candidates: int = 1
     decode_mode: str = "sequential"
     seconds: float | None = None
@@ -1044,6 +1105,192 @@ class InferenceRuntime:
         )
         return ref_latent_patched, ref_mask
 
+    def _load_performance_latent(
+        self,
+        *,
+        req: SamplingRequest,
+        batch_size: int,
+        max_latent_steps: int | None,
+        messages: list[str],
+    ) -> torch.Tensor:
+        """
+        Encode the performance source into a patched generation-space latent for
+        SDEdit-style performance transfer. Unlike the reference latent (which is
+        consumed by the speaker encoder), this latent lives in the same patched
+        space as the RF sampler's output and becomes its starting point. Returns
+        a tensor of shape (batch_size, patched_steps, patched_latent_dim).
+        """
+        runtime_dtype = next(self.model.parameters()).dtype
+        if req.perf_latent is not None:
+            latent_raw = torch.load(req.perf_latent, map_location="cpu", weights_only=True)
+            latent = _coerce_latent_shape(
+                latent_raw, latent_dim=self.model_cfg.latent_dim
+            ).unsqueeze(0)
+        else:
+            if req.perf_audio is not None:
+                wav, sr = _coerce_reference_audio(req.perf_audio, req.perf_audio_sample_rate)
+            else:
+                wav, sr = _load_audio(req.perf_wav)
+            latent = self.codec.encode_waveform(
+                wav.unsqueeze(0),
+                sample_rate=int(sr),
+                normalize_db=req.ref_normalize_db,
+                ensure_max=bool(req.ref_ensure_max),
+            ).cpu()
+
+        if max_latent_steps is not None and latent.shape[1] > max_latent_steps:
+            messages.append(
+                f"warning: performance source ({latent.shape[1]} latent steps) exceeds the "
+                f"max_seconds bound ({max_latent_steps} steps). Trimming performance source."
+            )
+            latent = latent[:, :max_latent_steps]
+
+        # Normalization happens before patchify: statistics are per latent
+        # channel over time, which is the axis that carries static timbre.
+        latent = self._normalize_performance_latent(req=req, latent=latent, messages=messages)
+
+        patched = patchify_latent(latent, self.model_cfg.latent_patch_size).to(
+            device=self.model_device,
+            dtype=runtime_dtype,
+        )
+        if patched.shape[1] == 0:
+            raise ValueError(
+                "Performance latent length became zero after patchify. Use a longer recording."
+            )
+        if batch_size > 1:
+            patched = patched.repeat(batch_size, 1, 1)
+        return patched
+
+    def _latent_stats_from(self, *, kind: str, path: Path, req: SamplingRequest) -> tuple:
+        """
+        Per-channel (mean, std) for one explicitly named kind of source.
+
+        A single utterance is a good enough estimate of these 2 scalars per latent
+        channel, so no pooling over a directory is offered.
+        """
+        latent_dim = int(self.model_cfg.latent_dim)
+        if kind == "stats":
+            return load_latent_stats(path, latent_dim=latent_dim)
+        if kind == "latent":
+            latent = _coerce_latent_shape(
+                torch.load(path, map_location="cpu", weights_only=True),
+                latent_dim=latent_dim,
+            ).float()
+        elif kind == "wav":
+            wav, sr = _load_audio(str(path))
+            latent = (
+                self.codec.encode_waveform(
+                    wav.unsqueeze(0),
+                    sample_rate=int(sr),
+                    normalize_db=req.ref_normalize_db,
+                    ensure_max=bool(req.ref_ensure_max),
+                )
+                .cpu()
+                .float()[0]
+            )
+        else:
+            raise ValueError(f"Unsupported statistics source kind: {kind!r}")
+        mean, std, _ = compute_latent_stats([latent])
+        return mean, std
+
+    def _resolve_performance_norm_stats(
+        self, *, req: SamplingRequest, messages: list[str]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Target statistics for performance normalization, in precedence order: an
+        explicit perf_norm_wav/perf_norm_latent/perf_norm_stats, the LoRA
+        adapter's shipped statistics, then reference audio, which already
+        describes the target speaker.
+
+        The LoRA file outranks reference audio because training measures it over
+        the character's whole dataset rather than one utterance.
+        """
+        mode = str(req.perf_normalize).strip().lower()
+        explicit = [
+            (field, kind, getattr(req, field))
+            for field, kind in (
+                ("perf_norm_stats", "stats"),
+                ("perf_norm_latent", "latent"),
+                ("perf_norm_wav", "wav"),
+            )
+            if getattr(req, field) is not None
+        ]
+        if len(explicit) > 1:
+            raise ValueError(
+                "Use exactly one of perf_norm_wav, perf_norm_latent, perf_norm_stats; got "
+                + ", ".join(field for field, _, _ in explicit)
+                + "."
+            )
+        if explicit:
+            field, kind, value = explicit[0]
+            path = Path(str(value)).expanduser()
+            if not path.exists():
+                raise ValueError(f"{field} not found: {path}")
+            messages.append(
+                f"info: performance normalization target stats from {field} ({path.name})."
+            )
+            return self._latent_stats_from(kind=kind, path=path, req=req)
+
+        adapter = self._resolve_lora_adapter_path(req.lora_adapter)
+        stats_path = None if adapter is None else find_latent_stats(adapter)
+        if stats_path is not None:
+            messages.append(
+                f"info: performance normalization target stats from the LoRA adapter "
+                f"({stats_path.parent.name}/{stats_path.name})."
+            )
+            return load_latent_stats(stats_path, latent_dim=int(self.model_cfg.latent_dim))
+
+        for field, kind in (("ref_latent", "latent"), ("ref_wav", "wav")):
+            value = getattr(req, field)
+            if value is not None:
+                path = Path(str(value)).expanduser()
+                messages.append(
+                    f"info: performance normalization target stats from {field} ({path.name})."
+                )
+                return self._latent_stats_from(kind=kind, path=path, req=req)
+
+        raise ValueError(
+            f"perf_normalize={mode!r} needs the target character's own latent statistics, and a "
+            "generic target does not work. Supply perf_norm_wav (or perf_norm_latent / "
+            f"perf_norm_stats) for the target character, use a LoRA adapter containing "
+            f"{LATENT_STATS_NAME} (training writes it into every checkpoint), or pass reference "
+            "audio via ref_wav/ref_latent. With only a Speaker Inversion embedding there is no "
+            "audio of the character to measure, so perf_norm_wav is required."
+        )
+
+    def _normalize_performance_latent(
+        self, *, req: SamplingRequest, latent: torch.Tensor, messages: list[str]
+    ) -> torch.Tensor:
+        """
+        Rewrite the performance latent's per-channel temporal statistics to the
+        target character's, so the source's static timbre stops pulling the
+        sampler toward that speaker while its temporal pattern (the acting)
+        survives. See SamplingRequest.perf_normalize.
+
+        See SamplingRequest.perf_normalize for where the target statistics are
+        resolved from.
+        """
+        mode = str(req.perf_normalize).strip().lower()
+        if mode in {"", "none"}:
+            return latent
+        if mode not in {"center", "adain"}:
+            raise ValueError(
+                f"perf_normalize must be one of none, center, adain; got {req.perf_normalize!r}."
+            )
+
+        tgt_mean, tgt_std = self._resolve_performance_norm_stats(req=req, messages=messages)
+        src = latent.float()
+        src_mean = src.mean(dim=1, keepdim=True)
+        tgt_mean = tgt_mean.to(src.device).view(1, 1, -1)
+        if mode == "center":
+            out = src - src_mean + tgt_mean
+        else:
+            src_std = src.std(dim=1, keepdim=True).clamp_min(1e-6)
+            tgt_std = tgt_std.to(src.device).view(1, 1, -1)
+            out = (src - src_mean) / src_std * tgt_std + tgt_mean
+        messages.append(f"info: performance latent normalized (mode={mode}).")
+        return out.to(dtype=latent.dtype)
+
     def _load_speaker_embedding_condition(
         self,
         *,
@@ -1519,7 +1766,43 @@ class InferenceRuntime:
 
             encoded_conditions = None
             hop_length = int(self.codec.model.hop_length)
-            if manual_seconds is not None:
+
+            # Performance transfer (SDEdit "i2i"): load the source into a patched
+            # generation-space latent and let it define the output length. When
+            # active, duration prediction / manual duration are bypassed entirely
+            # (the recording dictates timing), and the latent seeds the RF sampler.
+            perf_init_latent = None
+            perf_active = req.perf_strength is not None and (
+                req.perf_wav is not None
+                or req.perf_latent is not None
+                or req.perf_audio is not None
+            )
+            if req.perf_strength is not None and not perf_active:
+                msg = "warning: perf_strength set but no perf_wav/perf_latent/perf_audio given; ignoring performance transfer."
+                messages.append(msg)
+                _log(msg)
+
+            if perf_active:
+                max_latent_steps = max(1, math.floor(max_seconds * self.codec.sample_rate / hop_length))
+                msg_count_before_perf = len(messages)
+                perf_init_latent = self._load_performance_latent(
+                    req=req,
+                    batch_size=num_candidates,
+                    max_latent_steps=max_latent_steps,
+                    messages=messages,
+                )
+                for perf_msg in messages[msg_count_before_perf:]:
+                    _log(perf_msg)
+                latent_steps = perf_init_latent.shape[1] * self.model_cfg.latent_patch_size
+                target_samples = int(latent_steps * hop_length)
+                msg = (
+                    f"info: performance transfer active (strength={float(req.perf_strength):.3f}); "
+                    f"length taken from performance source: {latent_steps} latent steps "
+                    f"({target_samples / float(self.codec.sample_rate):.3f}s), duration predictor bypassed."
+                )
+                messages.append(msg)
+                _log(msg)
+            elif manual_seconds is not None:
                 clamped_seconds = min(max_seconds, max(min_seconds, manual_seconds))
                 if clamped_seconds != manual_seconds:
                     duration_msg = (
@@ -1651,6 +1934,8 @@ class InferenceRuntime:
                 sway_coeff=float(req.sway_coeff),
                 cuda_graph_cache=self._cuda_graph_cache,
                 encoded_conditions=encoded_conditions,
+                init_latent=perf_init_latent,
+                init_strength=float(req.perf_strength) if perf_active else None,
             )
             stage_sec = _measure_end(self.model_device, t0)
             stage_timings.append(("sample_rf", stage_sec))
