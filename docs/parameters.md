@@ -379,11 +379,12 @@ Dynamic LoRA loading requires `--compile-model` to remain disabled.
 Common presets:
 
 - `diffusion_attn`: small, focused adaptation of diffusion attention.
-- `diffusion_self_speaker_attn`: `diffusion_attn` minus the text/caption cross-attention
-  projections and the attention output gate, so only self-attention and the speaker
-  condition adapt. Preserves the base model's response to the text itself — pick it when
+- `diffusion_attn_no_text`: `diffusion_attn` minus the text and caption cross-attention
+  projections, so the DiT keeps reading text exactly as the base model does. Pick it when
   fine-tuning on data that lacks the base model's annotation vocabulary (e.g. the
-  acting-direction emojis), which would otherwise be re-tuned away.
+  acting-direction emojis), which would otherwise be re-tuned away. The effect is modest:
+  measured on a single-speaker set, it recovers about 10–20% of the response the default
+  preset loses, so treat it as one lever among several rather than a fix.
 - `diffusion_attn_mlp`: broader diffusion adaptation.
 - `conditioning`: adapts conditioning projections.
 - `all_attn_mlp`: broad adaptation across encoders and diffusion blocks.
