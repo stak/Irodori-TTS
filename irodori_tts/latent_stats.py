@@ -129,7 +129,26 @@ def iter_dataset_latents(dataset) -> Iterator[torch.Tensor]:
     Reading a whole character dataset costs about a second (~2.4k utterances,
     40 MB), which is nothing against a training run, and sampling a subset
     measurably shifts the estimate -- so this deliberately has no cap.
+
+    The dataset caches its manifest handle, and DataLoader forks its workers
+    from whoever calls this. A handle left open here is inherited by every
+    worker as one shared file description: they seek on a single offset and
+    read each other's lines, which kills training on the first batch with a
+    JSONDecodeError (and, on speaker-conditioned multi-speaker sets, can pair a
+    line with the wrong speaker_id without any error at all). Close it on the
+    way out so every worker opens its own.
     """
-    for index in range(len(dataset)):
-        item = dataset._read_item(index)
-        yield dataset._load_latent(item["latent_path"])
+    if not hasattr(dataset, "_manifest_fp"):
+        raise AttributeError(
+            f"{type(dataset).__name__} no longer exposes _manifest_fp; the "
+            "fork-safety close below needs updating before this can be used "
+            "ahead of a forking DataLoader."
+        )
+    try:
+        for index in range(len(dataset)):
+            item = dataset._read_item(index)
+            yield dataset._load_latent(item["latent_path"])
+    finally:
+        fp = dataset._manifest_fp
+        if fp is not None and not fp.closed:
+            fp.close()
