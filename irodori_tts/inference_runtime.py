@@ -436,6 +436,17 @@ def _maybe_compile_inference_model(
         return model
     if not hasattr(torch, "compile"):
         raise RuntimeError("compile_model=True requires torch.compile (PyTorch 2+).")
+    # IRODORI_COMPILE_AUTOTUNE=1 additionally benchmarks Triton GEMM candidates
+    # against cuBLAS per matmul shape at compile time (inductor
+    # max_autotune_gemm). cuBLAS heuristics on some GPU/CUDA combinations have
+    # narrow shape-specific cliffs (measured 1.5-3x on sm_120/cu128, for fused
+    # and unfused shapes alike); autotuning dodges them at the cost of extra
+    # one-time compile latency, absorbed by precompile.py's disk cache.
+    if os.environ.get("IRODORI_COMPILE_AUTOTUNE", "0").strip() == "1":
+        import torch._inductor.config as _inductor_config
+
+        _inductor_config.max_autotune_gemm = True
+        print("[runtime] inductor GEMM autotuning enabled", flush=True)
     # dynamic=None (auto) compiles the first-seen shape statically and switches
     # to dynamic-shape kernels on the second, so the many latent-length buckets
     # do not each pay a full compile.
