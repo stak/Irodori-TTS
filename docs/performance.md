@@ -132,7 +132,8 @@ outputs **bit-identically**; the remaining always-on optimizations are exact.
 |---|---|
 | Upstream parity, output comparison, one-shot `infer.py` runs | defaults (nothing set) |
 | Windows interactive / batch production | `IRODORI_PERF_PROFILE=recommended`; bf16 model + fp32 codec precision recommended |
-| Linux/WSL2 maximum speed | `recommended` + `IRODORI_COMPILE=1`; run `precompile.py` once beforehand (see torch.compile section) |
+| Linux/WSL2 maximum speed | `recommended` + `IRODORI_COMPILE=1` + `IRODORI_COMPILE_AUTOTUNE=1`; run `precompile.py` once beforehand with the *same* variables (see torch.compile section) |
+| Serving long input | keep the caller's chunking from emitting chunks in the ~23.1-23.7 s band, where both fused GEMM and autotune measured a regression (see [Fused same-input GEMMs](#fused-same-input-gemms)). One long utterance is fine; repeated chunks landing in that bucket pay it every time |
 | Rotating LoRA adapters | any of the above + `lora_hot_swap=true` (non-DoRA adapters, `modules_to_save` at most `duration_predictor`) |
 | Speaker-inversion or reference-audio conditioning | as above; SI shapes are stable and reuse graphs, each new reference-audio length captures once (~1 s) |
 | Best-of-N (`num_candidates > 1`) | as above; each candidate count is its own graph/compile shape, so fix one operating `n` where possible |
@@ -184,10 +185,18 @@ Caveats:
 - `IRODORI_COMPILE_AUTOTUNE=1` removes those cliffs at the kernel level
   (Triton beats the cliffed cuBLAS choice 4x at rows 592) and measured
   fastest for short/medium utterances (sample_rf -22% / -40% vs unfused
-  cuBLAS). But with the default `dynamic` compile the tuned tile is chosen
-  once and reused across all latent lengths, which measured ~+14% on long
-  (~23 s) utterances for fused and unfused alike. Prefer it for workloads
-  dominated by short/medium lines; leave it off when long utterances matter.
+  cuBLAS). The one regression measured against plain fused was +4.5% at a
+  ~23.1 s utterance - i.e. inside the same cliff bucket - which is
+  consistent with the default `dynamic` compile choosing one tuned tile and
+  reusing it across latent lengths. Because both regressions are confined
+  to particular utterance *lengths* rather than growing with length, what
+  decides the outcome is the length distribution a workload produces: a
+  server-side chunker that repeatedly emits chunks landing in the bad
+  bucket pays it on every chunk. Measured on the serving setup with
+  chunking effectively off (a `chunk_min_chars` high enough that long input
+  stays one utterance), autotune is a small net win with no long-text
+  regression, and it is the recommended serving configuration. Keep it off
+  for a workload whose chunk lengths you have not measured.
 - **LoRA**: the fused buffers mirror the merged base weights and are
   refreshed in place on every LoRA load/merge/unmerge/hot-swap (cached
   CUDA graphs survive exactly as they do for hot-swap). When the active
@@ -226,6 +235,12 @@ Requirements and behavior:
   runtime pre-builds the RoPE caches and avoids trace-unstable code paths to
   guarantee this). A cold inductor cache costs ~3.5 min of compiles across
   the full shape range; the on-disk cache cuts later processes to ~1 min.
+- `IRODORI_COMPILE_AUTOTUNE=1` is part of the cache identity: autotuned
+  kernels are separate cache entries, so a cache warmed without it does not
+  serve a process running with it (and vice versa). Autotuning also
+  benchmarks candidates per GEMM shape, which makes a cold run
+  substantially slower than the figures above. Run `precompile.py` with the
+  same value the server will use.
 - Outputs change (fused kernels = different float schedule), like switching
   model precision: same seed remains deterministic - verified bit-identical
   across independent processes - but it is a different take than the
