@@ -26,7 +26,7 @@ switch:
 | `IRODORI_PERF_PROFILE` | Meaning |
 |---|---|
 | `upstream` (default) | TF32, LoRA merge, the sampler CUDA graphs, the duration-prediction CUDA graph, fp16 decode and text bucketing are all **off**. Outputs are **bit-identical to unmodified upstream Irodori-TTS** (for `num_candidates > 1` the fork's per-candidate seed derivation applies regardless of profile; see the summary table). |
-| `recommended` | The fork's tuned set: all six on. This is the configuration every measurement in this document refers to. |
+| `recommended` | The fork's tuned set: all seven on. This is the configuration every measurement in this document refers to (the fused-GEMM rows state their own measurement setup). |
 
 An unrecognized `IRODORI_PERF_PROFILE` value raises `ValueError` at startup
 rather than falling back to a default. The value is trimmed and lowercased, so
@@ -61,6 +61,8 @@ and interacts with bucketing.
 | CUDA per-step graph replay of the sampling loop | CUDA only | exact vs eager; see bucketing note | profile; `IRODORI_DISABLE_CUDA_GRAPH` |
 | CUDA graph replay of condition encoding + duration prediction | CUDA only | exact (bit-identical vs eager) | profile; `IRODORI_DISABLE_DURATION_GRAPH` |
 | fp16 codec decode (decoder-only, deterministic algorithms) | CUDA only | ~58-60 dB SNR vs fp32 (inaudible, deterministic) | profile; `IRODORI_DISABLE_FP16_DECODE` |
+| Fused same-input GEMMs in the DiT (wq/wk/wv/gate and w1/w3 concatenated) | all | ~30-45 dB SNR eager (deterministic); under `IRODORI_COMPILE` a different sampling trajectory (judge by ear) | profile; `IRODORI_DISABLE_FUSED_GEMM` |
+| Inductor GEMM autotuning for the compiled DiT (opt-in) | CUDA + Triton | different sampling trajectory (judge by ear); deterministic | `IRODORI_COMPILE_AUTOTUNE=1` (requires `IRODORI_COMPILE=1`) |
 | Text-length bucketing (short texts padded to 64 instead of max_text_len) | all | ~41 dB SNR for short texts (inaudible, deterministic) | profile; `IRODORI_TEXT_BUCKETS` |
 | torch.compile-fused kernels replayed inside the CUDA step graphs (opt-in) | CUDA + Triton (Linux/WSL2) | different sampling trajectory (judge by ear); deterministic | `IRODORI_COMPILE=1` to enable |
 | Latent-length bucketing (graphs shared across lengths) | CUDA only | ~47 dB SNR when padding occurs (inaudible, deterministic) | `IRODORI_CUDA_GRAPH_BUCKET=1` disables padding |
@@ -103,6 +105,8 @@ kernels themselves (see [torch.compile](#torchcompile-linux--wsl2-opt-in)).
 | `IRODORI_DISABLE_DURATION_GRAPH` | (profile) | `1` keeps condition encoding + duration prediction eager (sampler graphs unaffected). `0` re-enables it, but the duration graph additionally requires the sampler graphs, so `0` alone does nothing under `upstream` — see the note below |
 | `IRODORI_DISABLE_FP16_DECODE` | (profile) | `1` keeps the codec decoder in fp32 (exact decode, ~2x slower), `0` forces fp16 decode. No-op unless codec precision is `fp32` *and* the codec device is CUDA — with `--codec-precision bf16` the flag is silently ignored in both directions |
 | `IRODORI_TEXT_BUCKETS` | (profile: `64` / `0`) | Comma-separated text-length buckets (tokens); short texts are padded to the smallest fitting bucket instead of max_text_len. `0` disables (upstream padding); empty is treated as unset |
+| `IRODORI_DISABLE_FUSED_GEMM` | (profile) | `1` keeps the DiT's wq/wk/wv/gate and w1/w3 projections as separate GEMMs, `0` forces the fused single-GEMM path (see [Fused same-input GEMMs](#fused-same-input-gemms)) |
+| `IRODORI_COMPILE_AUTOTUNE` | `0` | `1` benchmarks Triton GEMM candidates against cuBLAS per matmul shape when compiling (inductor `max_autotune_gemm`). Only meaningful with `IRODORI_COMPILE=1`; see the fused-GEMM section for when it helps and when it hurts |
 | `IRODORI_COMPILE` | `0` | `1` runs the DiT through torch.compile and replays the fused kernels inside the CUDA step graphs. Requires a working Triton toolchain (Linux/WSL2 + C compiler); no effect on outputs' determinism, but the sampling trajectory changes |
 | `IRODORI_CUDA_GRAPH_BUCKET` | `16` | Latent-length bucket size in patched steps; `1` disables padding |
 | `IRODORI_CUDA_GRAPH_CACHE` | `64` | Max cached graph entries (per-entry VRAM is small; pool and condition buffers are shared) |
@@ -151,6 +155,53 @@ outputs **bit-identically**; the remaining always-on optimizations are exact.
   while lowering quality (bf16 decode measured ~42 dB) and moving the
   reference-audio *encoder* off fp32. Note that `bf16` also disables the fp16
   decode path entirely, since that path requires an fp32 codec.
+
+## Fused same-input GEMMs
+
+`JointAttention` computes wq/wk/wv/gate from one input and `SwiGLU` computes
+w1/w3 from one input. At this model's sizes each projection GEMM is
+occupancy-bound (widening out_features barely changes kernel time), so the
+recommended profile concatenates each group's weights and runs one GEMM per
+group (12 layers x 2 groups). Measured over the production M range
+(latent-bucket x CFG-batch row counts, 16..2256), the fused attention GEMM
+runs at a median 0.44x of the four separate GEMMs and the fused SwiGLU at
+0.89x of two.
+
+End-to-end (RTX PRO 6000 Blackwell, bf16 model, `recommended` +
+`IRODORI_COMPILE=1`, LoRA + speaker-inversion request, medians of 30
+back-to-back runs): sample_rf 109 -> 94 ms (~3.8 s utterance) and
+211 -> 135 ms (~10.6 s utterance); total_to_decode -12% / -30%.
+
+Caveats:
+
+- **cuBLAS shape cliffs**: sm_120/cu128 cuBLAS heuristics have narrow
+  single-shape cliffs. In the production range the only *net* regression is
+  row count 592 (a ~23.1-23.7 s utterance's non-CFG steps at batch 1):
+  the fused attention GEMM runs 1.7x slower there and end-to-end
+  sample_rf regresses ~+9% for utterances in that band. Everywhere else
+  fused wins or ties (small SwiGLU-only cliffs at rows 208/224/400/416 are
+  outweighed by the attention win at those same shapes).
+- `IRODORI_COMPILE_AUTOTUNE=1` removes those cliffs at the kernel level
+  (Triton beats the cliffed cuBLAS choice 4x at rows 592) and measured
+  fastest for short/medium utterances (sample_rf -22% / -40% vs unfused
+  cuBLAS). But with the default `dynamic` compile the tuned tile is chosen
+  once and reused across all latent lengths, which measured ~+14% on long
+  (~23 s) utterances for fused and unfused alike. Prefer it for workloads
+  dominated by short/medium lines; leave it off when long utterances matter.
+- **LoRA**: the fused buffers mirror the merged base weights and are
+  refreshed in place on every LoRA load/merge/unmerge/hot-swap (cached
+  CUDA graphs survive exactly as they do for hot-swap). When the active
+  adapter cannot be merged (merge disabled by profile/override, DoRA, or a
+  merge failure) the runtime disables fusion for the session, drops cached
+  graphs, and logs a warning - so under `upstream`-style merge-off setups
+  this optimization is effectively unavailable.
+- **Output**: eager fused output measured ~30-45 dB SNR vs unfused (kernel
+  reduction order, deterministic). Under `IRODORI_COMPILE` the fused path
+  compiles different kernels, which - like enabling compile itself -
+  yields a different sampling trajectory: same text/duration/loudness,
+  decorrelating over long utterances. Judge by ear.
+- **VRAM**: the fused buffers duplicate the DiT projection weights
+  (~190M params, ~380 MiB at bf16).
 
 ## torch.compile (Linux / WSL2, opt-in)
 
