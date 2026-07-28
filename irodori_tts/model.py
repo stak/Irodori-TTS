@@ -265,6 +265,12 @@ class JointAttention(nn.Module):
         self.q_norm = RMSNorm((self.heads, self.head_dim), eps=norm_eps)
         self.k_norm = RMSNorm((self.heads, self.head_dim), eps=norm_eps)
 
+        # Inference-only fused copy of cat(wq, wk, wv, gate) along out_features.
+        # None (the training default) selects the per-module projections; the
+        # inference runtime installs and refreshes it, and it must always mirror
+        # the *effective* (LoRA-merged) weights of those four modules.
+        self.register_buffer("_fused_qkvg", None, persistent=False)
+
     def _apply_rotary_half(self, x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
         x_rot, x_passthrough = x.chunk(2, dim=-2)
         x_rot = apply_rotary_emb(x_rot, freqs_cis)
@@ -344,9 +350,16 @@ class JointAttention(nn.Module):
         context_kv: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
-        q = self.wq(x).reshape(bsz, seq_len, self.heads, self.head_dim)
-        k_self = self.wk(x).reshape(bsz, seq_len, self.heads, self.head_dim)
-        v_self = self.wv(x).reshape(bsz, seq_len, self.heads, self.head_dim)
+        if self._fused_qkvg is not None:
+            qkvg = F.linear(x, self._fused_qkvg)
+            qkv = qkvg[..., : 3 * self.dim].view(bsz, seq_len, 3, self.heads, self.head_dim)
+            q, k_self, v_self = qkv.unbind(dim=2)
+            gate = qkvg[..., 3 * self.dim :]
+        else:
+            q = self.wq(x).reshape(bsz, seq_len, self.heads, self.head_dim)
+            k_self = self.wk(x).reshape(bsz, seq_len, self.heads, self.head_dim)
+            v_self = self.wv(x).reshape(bsz, seq_len, self.heads, self.head_dim)
+            gate = self.gate(x)
         if context_kv is None:
             projected = self.project_context_kv(
                 text_context=text_context,
@@ -432,18 +445,25 @@ class JointAttention(nn.Module):
             is_causal=False,
         ).transpose(1, 2)
         y = y.reshape(bsz, seq_len, self.dim)
-        y = y * torch.sigmoid(self.gate(x))
+        y = y * torch.sigmoid(gate)
         return self.wo(y)
 
 
 class SwiGLU(nn.Module):
     def __init__(self, dim: int, hidden_dim: int):
         super().__init__()
+        self.hidden_dim = hidden_dim
         self.w1 = nn.Linear(dim, hidden_dim, bias=False)
         self.w2 = nn.Linear(hidden_dim, dim, bias=False)
         self.w3 = nn.Linear(dim, hidden_dim, bias=False)
 
+        # Inference-only fused copy of cat(w1, w3); see JointAttention._fused_qkvg.
+        self.register_buffer("_fused_w13", None, persistent=False)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._fused_w13 is not None:
+            h = F.linear(x, self._fused_w13)
+            return self.w2(F.silu(h[..., : self.hidden_dim]) * h[..., self.hidden_dim :])
         return self.w2(F.silu(self.w1(x)) * self.w3(x))
 
 
