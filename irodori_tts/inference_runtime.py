@@ -19,7 +19,7 @@ import torchaudio
 from safetensors import safe_open
 from safetensors.torch import load_file as load_safetensors_file
 
-from . import perf_profile
+from . import fused_gemm, perf_profile
 from .codec import DACVAECodec, patchify_latent, unpatchify_latent
 from .latent_stats import (
     LATENT_STATS_NAME,
@@ -436,6 +436,17 @@ def _maybe_compile_inference_model(
         return model
     if not hasattr(torch, "compile"):
         raise RuntimeError("compile_model=True requires torch.compile (PyTorch 2+).")
+    # IRODORI_COMPILE_AUTOTUNE=1 additionally benchmarks Triton GEMM candidates
+    # against cuBLAS per matmul shape at compile time (inductor
+    # max_autotune_gemm). cuBLAS heuristics on some GPU/CUDA combinations have
+    # narrow shape-specific cliffs (measured 1.5-3x on sm_120/cu128, for fused
+    # and unfused shapes alike); autotuning dodges them at the cost of extra
+    # one-time compile latency, absorbed by precompile.py's disk cache.
+    if os.environ.get("IRODORI_COMPILE_AUTOTUNE", "0").strip() == "1":
+        import torch._inductor.config as _inductor_config
+
+        _inductor_config.max_autotune_gemm = True
+        print("[runtime] inductor GEMM autotuning enabled", flush=True)
     # dynamic=None (auto) compiles the first-seen shape statically and switches
     # to dynamic-shape kernels on the second, so the many latent-length buckets
     # do not each pay a full compile.
@@ -675,6 +686,12 @@ class InferenceRuntime:
         self._merged_lora_path: str | None = None
         self._cuda_graph_cache: dict = {}
         self._last_lora_token: str | None = None
+        # Fused same-input GEMMs (profile-gated). The initial install must
+        # happen before the first forward so the torch.compile guard on the
+        # fused buffers never flips mid-session.
+        self._fused_gemm_enabled = perf_profile.optimization_enabled(fused_gemm.DISABLE_ENV)
+        self._fused_gemm_dirty = self._fused_gemm_enabled
+        self._sync_fused_gemm(log_fn=lambda msg: print(msg, flush=True))
 
     @classmethod
     def from_key(cls, key: RuntimeKey) -> InferenceRuntime:
@@ -786,6 +803,53 @@ class InferenceRuntime:
             default_caption_max_len=default_caption_max_len,
         )
 
+    def _sync_fused_gemm(self, *, log_fn: Callable[[str], None]) -> None:
+        """
+        Rebuild the fused-GEMM weight buffers after any base-weight mutation.
+
+        Fusion bypasses the per-module LoRA wrappers, so it is only valid
+        while every fused projection's effective weight equals its base
+        weight (adapter merged, disabled, or absent). Refreshes copy in
+        place, so cached CUDA graphs survive exactly like they survive
+        in-place LoRA hot-swap.
+        """
+        if not self._fused_gemm_enabled or not self._fused_gemm_dirty:
+            return
+        active_unmerged = (
+            self._last_lora_token not in (None, "__base__")
+            and self._merged_lora_path != self._last_lora_token
+        )
+        if active_unmerged:
+            self._disable_fused_gemm(
+                "the active LoRA adapter is not merged into base weights",
+                log_fn=log_fn,
+            )
+            return
+        try:
+            groups = fused_gemm.install_fused_gemm(self.model)
+        except fused_gemm.FusedGemmUnavailable as exc:
+            self._disable_fused_gemm(str(exc), log_fn=log_fn)
+            return
+        self._fused_gemm_dirty = False
+        log_fn(f"[runtime] fused-GEMM buffers synced ({groups} groups)")
+
+    def _disable_fused_gemm(self, reason: str, *, log_fn: Callable[[str], None]) -> None:
+        """
+        Fall back to the unfused forward path for the rest of the session.
+        Captured graphs (and, under IRODORI_COMPILE, the guard on the fused
+        buffers) baked in the fused path, so the graph cache must go; the
+        next warmup recaptures (and recompiles) on the unfused path.
+        """
+        self._fused_gemm_enabled = False
+        self._fused_gemm_dirty = False
+        fused_gemm.remove_fused_gemm(self.model)
+        dropped = len(self._cuda_graph_cache)
+        self._cuda_graph_cache.clear()
+        log_fn(
+            f"warning: fused GEMM disabled ({reason}); "
+            f"dropped {dropped} cached CUDA graph entries."
+        )
+
     def _resolve_lora_adapter_path(self, adapter_path: str | None) -> str | None:
         if adapter_path is None:
             return None
@@ -819,12 +883,14 @@ class InferenceRuntime:
         should_time = adapter_path is not None and str(adapter_path).strip() != ""
         t0 = _measure_start(self.model_device) if should_time else None
         try:
-            return self._prepare_lora_for_request_inner(
+            result = self._prepare_lora_for_request_inner(
                 adapter_path,
                 messages=messages,
                 log_fn=log_fn,
                 hot_swap=hot_swap,
             )
+            self._sync_fused_gemm(log_fn=log_fn)
+            return result
         finally:
             if t0 is not None:
                 stage_sec = _measure_end(self.model_device, t0)
@@ -962,6 +1028,7 @@ class InferenceRuntime:
             dtype=self._model_dtype,
         )
         self.model.eval()
+        self._fused_gemm_dirty = True
         self._merge_lora_for_speed(resolved_path, messages=messages, log_fn=log_fn)
         return nullcontext()
 
@@ -990,6 +1057,7 @@ class InferenceRuntime:
             log_fn(msg)
             return
         self._merged_lora_path = resolved_path
+        self._fused_gemm_dirty = True
         msg = "info: merged LoRA adapter into base weights for faster inference."
         messages.append(msg)
         log_fn(msg)
@@ -1000,6 +1068,7 @@ class InferenceRuntime:
         unmerge_adapter = getattr(self.model, "unmerge_adapter", None)
         if callable(unmerge_adapter):
             unmerge_adapter()
+            self._fused_gemm_dirty = True
             log_fn(f"[runtime] unmerged LoRA adapter: {self._merged_lora_path}")
         self._merged_lora_path = None
 

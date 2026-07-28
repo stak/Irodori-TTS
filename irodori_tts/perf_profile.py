@@ -8,7 +8,10 @@ Irodori-TTS are grouped behind a single profile switch:
   bit-identical to unmodified upstream Irodori-TTS.
 - ``IRODORI_PERF_PROFILE=recommended``: the fork's tuned set - TF32 matmul,
   per-request LoRA merge, CUDA graph replay (sampler and duration graphs),
-  fp16 codec decode, and text-length bucketing (bucket 64).
+  fp16 codec decode, text-length bucketing (bucket 64), and fused same-input
+  GEMMs in the DiT (``IRODORI_DISABLE_FUSED_GEMM``; requires the LoRA merge
+  optimization for adapter requests - with merge disabled the runtime falls
+  back to the unfused path).
 
 The individual environment variables always take precedence over the profile,
 in both directions: ``IRODORI_DISABLE_TF32=1`` forces TF32 off under
