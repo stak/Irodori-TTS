@@ -576,6 +576,7 @@ Irodori-TTS/
 │   ├── watermark.py            # SilentCipher watermarking wrapper
 │   ├── gradio_emoji_palette.py # Emoji palette widget for the Gradio UIs
 │   ├── perf_profile.py         # IRODORI_PERF_PROFILE resolution (fork)
+│   ├── fused_gemm.py           # Fused same-input DiT GEMMs (fork)
 │   ├── optim.py                # Muon + AdamW optimizer
 │   └── progress.py             # Training progress tracker
 │

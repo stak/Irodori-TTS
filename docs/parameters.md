@@ -575,7 +575,12 @@ decode path that the recommended profile uses instead.
 `--compile-model` helps when serving many requests with similar lengths. On
 Linux/WSL2 the fork's `IRODORI_COMPILE=1` path goes further by replaying compiled
 kernels inside CUDA graphs; run `precompile.py` once first so no request pays a
-cold compile.
+cold compile. Adding `IRODORI_COMPILE_AUTOTUNE=1` picks each GEMM kernel by
+benchmark rather than by the cuBLAS heuristic, which is worth a further few ms
+per request but must be set for `precompile.py` too - it changes the
+compile-cache identity. See
+[performance.md](performance.md#fused-same-input-gemms) for the one utterance
+length band where it (and the fused-GEMM path) measured slower.
 
 ### Lower VRAM Inference
 
