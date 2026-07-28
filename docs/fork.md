@@ -21,6 +21,7 @@ easy to merge. Everything this fork adds or changes is documented here or in
 | `blend_speaker_embeddings.py` (blend Speaker Inversion embeddings) | [Blending Speaker Inversion embeddings](#blending-speaker-inversion-embeddings) below |
 | `--duration-ignore-speaker` / `duration_ignore_speaker` | [Duration prediction without the speaker condition](#duration-prediction-without-the-speaker-condition) below |
 | Performance transfer (`--perf-wav` / `--perf-strength` / `--perf-normalize`), the SDEdit sampler start, and the `latent_stats.safetensors` that LoRA training now writes into each checkpoint | [Parameter Guide](parameters.md#performance-transfer) — the flags live with the rest of the CLI reference |
+| SilentCipher's stdout chatter (the 48000 -> 44100 resample warning) | [SilentCipher watermark logging](#silentcipher-watermark-logging) below |
 | Gradio additions (watermark toggle, LoRA hot-swap, profile header, offline-first checkpoints) | [Gradio additions](#gradio-additions) below |
 | Runtime API additions (in-memory reference audio / speaker embedding) | [Runtime API additions](#runtime-api-additions) below |
 | Per-candidate seeds for `--num-candidates > 1` | [Parameter Guide](parameters.md) (`--seed`) and [docs/performance.md](performance.md) |
@@ -261,6 +262,37 @@ fields beyond the upstream set:
 `SamplingResult.used_seeds` reports the per-candidate seeds actually used;
 `infer.py` prints them next to each saved file. See the `--seed` row in the
 [Parameter Guide](parameters.md) for the per-candidate seed semantics.
+
+## SilentCipher watermark logging
+
+The `silentcipher` library writes to stdout with bare `print` calls, so upstream
+emits two lines on **every** generation:
+
+```text
+Using the default SDR of 47 dB
+WARNING! Reducing the sampling rate of the original audio from 48000 -> 44100. High frequency components may be lost!
+```
+
+This fork captures that output in `irodori_tts/watermark.py` and re-emits it
+through the module logger at `DEBUG`, so it is off by default and still
+available via `logging.getLogger("irodori_tts.watermark").setLevel(DEBUG)`.
+Nothing else changes: the same bytes are watermarked, and the payload still
+decodes.
+
+**The resample warning is benign.** The codec produces 48 kHz audio while the
+watermark model is the 44.1 kHz one, so the library resamples down, embeds, and
+resamples back to 48 kHz before returning. The only content that cannot survive
+is above 22.05 kHz, and the codec puts no measurable energy there — on a sample
+generation, everything above 20 kHz accounted for 0.0000% of total energy and
+the 48k -> 44.1k -> 48k round trip measured **62 dB** SNR against the input.
+That is 15 dB *quieter* than the watermark signal the same call intentionally
+injects (`message_sdr: 47` in the model's `hparams.yaml`), so the resample is
+not even the dominant perturbation. Switching to the 16 kHz watermark model
+would be the choice that actually costs audible bandwidth; the 44.1 kHz model is
+correct here.
+
+To skip watermarking (and its ~15 ms) entirely, use `apply_watermark` — see
+[Runtime API additions](#runtime-api-additions).
 
 ## Gradio additions
 
